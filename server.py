@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""fc-viewer: a tiny revision store + static server for the in-browser FreeCAD/STEP viewer.
+
+  python3 server.py [--host 0.0.0.0] [--port 8642] [--data ./data]
+
+Revisions are plain files: <data>/store/<name>/<n>.<ext> plus <data>/store/<name>/revisions.json.
+No database. Python stdlib only.
+
+API
+  GET  /api/models                       names, each with its revision count and latest revision
+  GET  /api/models/<name>                that name's revisions (rev, filename, ext, message, created, size)
+  GET  /api/models/<name>/<rev|latest>   the file of one revision
+  POST /api/models/<name>                push the next revision (PUT works too). Either
+                                           a raw body + ?filename=<f>&message=<m>, or
+                                           multipart/form-data with fields file (+ filename) and message.
+                                         An upload identical to the latest revision is not stored again.
+  GET  /api/models/<name>/<rev>/thumbnail   a PNG: the one rendered by the browser, else the one inside
+                                           the .FCStd (thumbnails/Thumbnail.png); 404 if neither
+  POST /api/models/<name>/<rev>/thumbnail   store a browser-rendered PNG beside the revision (<= 512 KiB)
+  GET  /api/models/<name>/meta           per-name metadata: {"orientation": [x, y, z, w]} (a unit quaternion)
+  PUT  /api/models/<name>/meta           set it (JSON); null clears a key. Kept in meta.json, never in the files.
+  POST /api/themes/import                {"url": vscodethemes / Marketplace / Open VSX URL or pub.ext, "theme"?: n}:
+                                           fetch the extension's .vsix (see themeimport.py), and either list its
+                                           themes to choose from or cache the chosen one in <data>/themes/
+  GET  /api/themes, GET|DELETE /api/themes/<id>   the cached themes (plain JSON, usable offline)
+  POST /api/exports?filename=<part>.stl  park a mesh for the slicer for an hour; returns {"url": ...}
+  GET  /export/<token>/<filename>        serve it (what OrcaSlicer downloads)
+"""
+import argparse
+import email.parser
+import email.policy
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import tempfile
+import threading
+import time
+import urllib.parse
+import zipfile
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import themeimport
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+WEB = os.path.join(ROOT, "web")
+VENDOR = {  # url prefix -> directory (served read-only, no listing)
+    "/vendor/three/": os.path.join(ROOT, "node_modules", "three"),
+    "/vendor/occt/": os.path.join(ROOT, "node_modules", "occt-import-js", "dist"),
+    "/vendor/fflate/": os.path.join(ROOT, "node_modules", "fflate", "esm"),
+    "/vendor/fonts/plex-sans/": os.path.join(ROOT, "node_modules", "@fontsource", "ibm-plex-sans-condensed", "files"),
+    "/vendor/fonts/plex-mono/": os.path.join(ROOT, "node_modules", "@fontsource", "ibm-plex-mono", "files"),
+}
+MODEL_EXTS = {"step", "stp", "fcstd", "brep", "brp", "iges", "igs", "stl"}
+EXPORT_EXTS = {"stl", "3mf", "obj", "step", "stp"}
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}$")
+MAX_UPLOAD = 1 << 30  # 1 GiB
+MAX_THUMB = 512 << 10  # a 256 px PNG is ~20-80 KiB
+MAX_META = 64 << 10
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+EXPORT_TTL = 3600
+TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm",
+         ".css": "text/css", ".html": "text/html; charset=utf-8", ".json": "application/json",
+         ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".stl": "model/stl", ".3mf": "model/3mf"}
+
+
+class BadRequest(Exception):
+    pass
+
+
+def safe_filename(name, default="part.stl"):
+    """a filename that is safe in a URL path and a file system: 'Cover (rev 2).stl' -> 'Cover_rev_2.stl'"""
+    base, dot, ext = os.path.basename(name or "").rpartition(".")
+    if not dot:
+        base, ext = ext, ""
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or os.path.splitext(default)[0]
+    ext = re.sub(r"[^A-Za-z0-9]", "", ext).lower()
+    return f"{base[:80]}.{ext}" if ext else base[:80]
+
+
+class Store:
+    def __init__(self, data_dir):
+        self.root = os.path.join(data_dir, "store")
+        self.exports = os.path.join(data_dir, "exports")
+        os.makedirs(self.root, exist_ok=True)
+        os.makedirs(self.exports, exist_ok=True)
+        self.lock = threading.Lock()
+
+    # -- revisions ---------------------------------------------------------
+    def _dir(self, name):
+        if not NAME_RE.match(name or "") or ".." in name:
+            raise BadRequest(f"bad name {name!r}: letters, digits, space and ._()+- only")
+        return os.path.join(self.root, name)
+
+    def revisions(self, name):
+        p = os.path.join(self._dir(name), "revisions.json")
+        if not os.path.exists(p):
+            return None
+        with open(p) as f:
+            return json.load(f)
+
+    def names(self):
+        out = []
+        for n in sorted(os.listdir(self.root)):
+            try:
+                revs = self.revisions(n)
+            except BadRequest:
+                continue
+            if revs:
+                rev = revs[-1]["rev"]
+                thumb = f"/api/models/{urllib.parse.quote(n, safe='')}/{rev}/thumbnail" if self.thumbnail(n, rev)[0] else None
+                out.append({"name": n, "revisions": len(revs), "latest": revs[-1], "thumbnail": thumb})
+        out.sort(key=lambda m: m["latest"]["created"], reverse=True)
+        return out
+
+    def add(self, name, filename, data, message="", created=None):
+        """store data as the next revision of name; returns (revision record, created?)"""
+        d = self._dir(name)
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        if ext not in MODEL_EXTS:
+            raise BadRequest(f"unsupported file type .{ext}: one of {sorted(MODEL_EXTS)}")
+        if not data:
+            raise BadRequest("empty file")
+        sha = hashlib.sha256(data).hexdigest()
+        with self.lock:
+            revs = self.revisions(name) or []
+            if revs and revs[-1]["sha256"] == sha:
+                return dict(revs[-1], unchanged=True), False
+            os.makedirs(d, exist_ok=True)
+            rev = len(revs) + 1
+            rec = {"rev": rev, "filename": os.path.basename(filename), "ext": ext, "message": message,
+                   "created": created or time.time(), "size": len(data), "sha256": sha}
+            _atomic_write(os.path.join(d, f"{rev}.{ext}"), data)
+            _atomic_write(os.path.join(d, "revisions.json"), json.dumps(revs + [rec], indent=1).encode())
+            return rec, True
+
+    def path(self, name, rev):
+        revs = self.revisions(name) or []
+        if rev == "latest" and revs:
+            r = revs[-1]
+        else:
+            try:
+                r = revs[int(rev) - 1] if int(rev) >= 1 else None
+            except (ValueError, IndexError):
+                r = None
+        if not r:
+            return None, None
+        return os.path.join(self._dir(name), f"{r['rev']}.{r['ext']}"), r
+
+    def record(self, name, rev):
+        """the revision record for an exact revision number (an int or its digits), else None"""
+        if isinstance(rev, str):
+            if not rev.isdigit():
+                return None
+            rev = int(rev)
+        revs = self.revisions(name) or []
+        return revs[rev - 1] if 1 <= rev <= len(revs) else None
+
+    # -- thumbnails ------------------------------------------------------------
+    def _thumb_file(self, name, rev):
+        return os.path.join(self._dir(name), f"{int(rev)}.thumb.png")
+
+    def thumbnail(self, name, rev):
+        """(png bytes, "rendered" | "embedded") or (None, None)"""
+        rec = self.record(name, rev)
+        if not rec:
+            return None, None
+        p = self._thumb_file(name, rec["rev"])
+        if os.path.isfile(p):
+            with open(p, "rb") as f:
+                return f.read(), "rendered"
+        if rec["ext"] == "fcstd":
+            png = fcstd_thumbnail(os.path.join(self._dir(name), f"{rec['rev']}.{rec['ext']}"))
+            if png:
+                return png, "embedded"
+        return None, None
+
+    def set_thumbnail(self, name, rev, data):
+        rec = self.record(name, rev)
+        if not rec:
+            return None
+        if not data or not data.startswith(PNG_MAGIC):
+            raise BadRequest("thumbnail must be a PNG")
+        if len(data) > MAX_THUMB:
+            raise BadRequest(f"thumbnail too large (max {MAX_THUMB} bytes)")
+        _atomic_write(self._thumb_file(name, rec["rev"]), data)
+        return rec
+
+    # -- per-name metadata -------------------------------------------------------
+    def meta(self, name):
+        p = os.path.join(self._dir(name), "meta.json")
+        if not os.path.isfile(p):
+            return {}
+        with open(p) as f:
+            return json.load(f)
+
+    def set_meta(self, name, patch):
+        if not isinstance(patch, dict):
+            raise BadRequest("meta must be a JSON object")
+        unknown = set(patch) - {"orientation"}
+        if unknown:
+            raise BadRequest(f"unknown meta keys {sorted(unknown)}")
+        q = patch.get("orientation")
+        if q is not None and not valid_orientation(q):
+            raise BadRequest("orientation must be a unit quaternion [x, y, z, w]")
+        with self.lock:
+            m = self.meta(name)
+            old = m.get("orientation")
+            if q is None or abs(abs(q[3]) - 1) < 1e-9:
+                m.pop("orientation", None)
+            else:
+                m["orientation"] = q
+            if m.get("orientation") != old:
+                # every rendered thumbnail shows the old orientation now
+                for r in self.revisions(name) or []:
+                    p = self._thumb_file(name, r["rev"])
+                    if os.path.exists(p):
+                        os.remove(p)
+            _atomic_write(os.path.join(self._dir(name), "meta.json"), json.dumps(m, indent=1).encode())
+            return m
+
+    # -- exports for the slicer ---------------------------------------------
+    def add_export(self, filename, data):
+        fn = safe_filename(filename)
+        if fn.rsplit(".", 1)[-1] not in EXPORT_EXTS:
+            raise BadRequest(f"export must be one of {sorted(EXPORT_EXTS)}")
+        if not data:
+            raise BadRequest("empty export")
+        self.expire_exports()
+        token = secrets.token_urlsafe(12)
+        os.makedirs(os.path.join(self.exports, token))
+        _atomic_write(os.path.join(self.exports, token, fn), data)
+        return f"/export/{token}/{fn}"
+
+    def export_path(self, token, fn):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", token) or fn != safe_filename(fn):
+            return None
+        p = os.path.join(self.exports, token, fn)
+        return p if os.path.isfile(p) else None
+
+    def expire_exports(self, now=None):
+        now = now or time.time()
+        for t in os.listdir(self.exports):
+            p = os.path.join(self.exports, t)
+            if now - os.path.getmtime(p) > EXPORT_TTL:
+                shutil.rmtree(p, ignore_errors=True)
+
+
+def valid_orientation(q):
+    return (isinstance(q, list) and len(q) == 4
+            and all(isinstance(c, (int, float)) and not isinstance(c, bool) and c == c and abs(c) != float("inf") for c in q)
+            and abs(sum(c * c for c in q) ** 0.5 - 1) < 1e-6)
+
+
+def fcstd_thumbnail(path):
+    """the PNG FreeCAD saves inside an .FCStd (thumbnails/Thumbnail.png), or None"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            info = z.getinfo("thumbnails/Thumbnail.png")
+            if info.file_size > 4 * MAX_THUMB:
+                return None
+            data = z.read(info)
+    except (KeyError, OSError, zipfile.BadZipFile):
+        return None
+    return data if data.startswith(PNG_MAGIC) else None
+
+
+def _atomic_write(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def parse_upload(headers, body, query):
+    """(filename, data, message) from a raw body + query, or a multipart/form-data body"""
+    ctype = headers.get("Content-Type", "")
+    if ctype.startswith("multipart/form-data"):
+        msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+            b"Content-Type: " + ctype.encode() + b"\r\n\r\n" + body)
+        fields, filename, data = {}, None, None
+        for part in msg.iter_parts():
+            n = part.get_param("name", header="content-disposition")
+            payload = part.get_payload(decode=True) or b""
+            if n == "file":
+                filename, data = part.get_filename(), payload
+            else:
+                fields[n] = payload.decode("utf-8", "replace")
+        filename = fields.get("filename") or filename or query.get("filename", "")
+        return filename, data, fields.get("message", query.get("message", ""))
+    return query.get("filename", ""), body, query.get("message", "")
+
+
+class Themes:
+    """VS Code themes imported from an extension, cached as plain JSON in <data>/themes/<id>.json"""
+    ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,150}$")
+    VSIX_TTL = 600
+
+    def __init__(self, data_dir):
+        self.dir = os.path.join(data_dir, "themes")
+        os.makedirs(self.dir, exist_ok=True)
+        self.connect = themeimport.default_connect
+        self.vsix = {}  # "pub.ext" -> (time, bytes, url): kept between "choose" and "import"
+        self.lock = threading.Lock()
+
+    def _path(self, tid):
+        return os.path.join(self.dir, tid + ".json") if self.ID_RE.match(tid or "") else None
+
+    def _get_vsix(self, pub, ext):
+        key, now = f"{pub}.{ext}", time.time()
+        with self.lock:
+            for k in [k for k, v in self.vsix.items() if now - v[0] > self.VSIX_TTL]:
+                del self.vsix[k]
+            hit = self.vsix.get(key)
+        if hit:
+            return hit[1], hit[2]
+        data, url = themeimport.download_vsix(pub, ext, connect=self.connect)
+        with self.lock:
+            self.vsix[key] = (now, data, url)
+        return data, url
+
+    def import_(self, body):
+        """(status, json): a list to choose from, or the cached theme"""
+        if not isinstance(body, dict) or not isinstance(body.get("url"), str):
+            raise BadRequest('give {"url": ...}')
+        try:
+            pub, ext, slug = themeimport.parse_ref(body["url"])
+            data, src = self._get_vsix(pub, ext)
+            themes = themeimport.list_themes(data)
+            index = body.get("theme")
+            if index is None:
+                pre, how = themeimport.preselect(themes, slug)
+                if len(themes) > 1:
+                    return 200, {"extension": f"{pub}.{ext}", "preselect": pre, "matched": how,
+                                 "choose": [{"index": t["index"], "label": t["label"], "uiTheme": t["uiTheme"]} for t in themes]}
+                index = 0
+            t = themeimport.load_theme(data, index)
+        except themeimport.ThemeImportError as e:
+            raise BadRequest(str(e))
+        tid = re.sub(r"[^a-z0-9]+", "-", f"{pub}.{ext}-{t['label']}".lower()).strip("-")[:150]
+        rec = {"id": tid, "name": t["name"], "type": t["type"], "colors": t["colors"],
+               "source": {"extension": f"{pub}.{ext}", "label": t["label"], "uiTheme": t["uiTheme"], "url": src, "imported": time.time()}}
+        _atomic_write(self._path(tid), json.dumps(rec, indent=1).encode())
+        return 201, rec
+
+    def list(self):
+        out = []
+        for fn in sorted(os.listdir(self.dir)):
+            if not fn.endswith(".json") or not self._path(fn[:-5]):
+                continue
+            try:
+                with open(os.path.join(self.dir, fn)) as f:
+                    r = json.load(f)
+                out.append({"id": r["id"], "name": r["name"], "type": r["type"], "extension": r.get("source", {}).get("extension")})
+            except (OSError, ValueError, KeyError):
+                continue
+        return out
+
+    def get(self, tid):
+        p = self._path(tid)
+        if not p or not os.path.isfile(p):
+            return None
+        with open(p) as f:
+            return json.load(f)
+
+    def delete(self, tid):
+        p = self._path(tid)
+        if not p or not os.path.isfile(p):
+            return False
+        os.remove(p)
+        return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "fc-viewer/0.1"
+
+    @property
+    def store(self):
+        return self.server.store
+
+    def log_message(self, fmt, *args):
+        if not getattr(self.server, "quiet", False):
+            super().log_message(fmt, *args)
+
+    def send_json(self, obj, status=200):
+        b = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def send_bytes(self, data, ctype, cache="no-cache"):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def send_file(self, path, download_name=None, cache="no-cache"):
+        ctype = TYPES.get(os.path.splitext(path)[1].lower()) or mimetypes.guess_type(path)[0] or "application/octet-stream"
+        size = os.path.getsize(path)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", cache)
+        if download_name:
+            q = urllib.parse.quote(download_name)
+            self.send_header("Content-Disposition", f"attachment; filename=\"{safe_filename(download_name)}\"; filename*=UTF-8''{q}")
+        self.end_headers()
+        if self.command != "HEAD":
+            with open(path, "rb") as f:
+                shutil.copyfileobj(f, self.wfile)
+
+    def error(self, status, msg):
+        self.send_json({"error": msg}, status)
+
+    def route(self):
+        u = urllib.parse.urlsplit(self.path)
+        parts = [urllib.parse.unquote(p) for p in u.path.split("/")[1:]]
+        query = dict(urllib.parse.parse_qsl(u.query))
+        return u.path, parts, query
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        path, parts, _ = self.route()
+        try:
+            if parts[:2] == ["api", "models"]:
+                if len(parts) == 2 or parts[2] == "":
+                    return self.send_json({"models": self.store.names()})
+                if len(parts) == 3:
+                    revs = self.store.revisions(parts[2])
+                    if not revs:
+                        return self.error(404, "no such name")
+                    revs = [dict(r, thumbnail=self.store.thumbnail(parts[2], r["rev"])[1]) for r in revs]
+                    return self.send_json({"name": parts[2], "revisions": revs, "meta": self.store.meta(parts[2])})
+                if len(parts) == 4 and parts[3] == "meta":
+                    if not self.store.revisions(parts[2]):
+                        return self.error(404, "no such name")
+                    return self.send_json(self.store.meta(parts[2]))
+                if len(parts) == 5 and parts[4] == "thumbnail":
+                    png, _ = self.store.thumbnail(parts[2], parts[3])
+                    return self.send_bytes(png, "image/png") if png else self.error(404, "no thumbnail")
+                if len(parts) == 4:
+                    p, r = self.store.path(parts[2], parts[3])
+                    return self.send_file(p, r["filename"], cache="private, max-age=31536000, immutable"
+                                          if parts[3] != "latest" else "no-cache") if p else self.error(404, "no such revision")
+                return self.error(404, "not found")
+            if parts == ["api", "themes"]:
+                return self.send_json({"themes": self.server.themes.list()})
+            if parts[:2] == ["api", "themes"] and len(parts) == 3:
+                t = self.server.themes.get(parts[2])
+                return self.send_json(t) if t else self.error(404, "no such theme")
+            if parts[0] == "export" and len(parts) == 3:
+                p = self.store.export_path(parts[1], parts[2])
+                return self.send_file(p, parts[2]) if p else self.error(404, "export expired or unknown")
+            return self.static(path)
+        except BadRequest as e:
+            return self.error(400, str(e))
+
+    def static(self, path):
+        for prefix, d in VENDOR.items():
+            if path.startswith(prefix):
+                return self.serve_under(d, path[len(prefix):])
+        return self.serve_under(WEB, "index.html" if path in ("/", "") else path.lstrip("/"))
+
+    def serve_under(self, base, rel):
+        base = os.path.realpath(base)
+        p = os.path.realpath(os.path.join(base, urllib.parse.unquote(rel)))
+        if not p.startswith(base + os.sep) or not os.path.isfile(p):
+            return self.error(404, "not found")
+        return self.send_file(p)
+
+    def read_body(self, limit=MAX_UPLOAD):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > limit:
+            raise BadRequest(f"body too large (max {limit} bytes)")
+        return self.rfile.read(n) if n else b""
+
+    def do_PUT(self):
+        self.do_POST()
+
+    def do_DELETE(self):
+        _, parts, _ = self.route()
+        if parts[:2] == ["api", "themes"] and len(parts) == 3 and self.server.themes.delete(parts[2]):
+            return self.send_json({"deleted": parts[2]})
+        return self.error(404, "not found")
+
+    def do_POST(self):
+        _, parts, query = self.route()
+        try:
+            if parts[:2] == ["api", "models"] and len(parts) == 4 and parts[3] == "meta":
+                if not self.store.revisions(parts[2]):
+                    return self.error(404, "no such name")
+                try:
+                    patch = json.loads(self.read_body(MAX_META) or b"null")
+                except ValueError:
+                    raise BadRequest("meta must be JSON")
+                return self.send_json(self.store.set_meta(parts[2], patch))
+            if parts[:2] == ["api", "models"] and len(parts) == 5 and parts[4] == "thumbnail":
+                if not self.store.revisions(parts[2]):
+                    return self.error(404, "no such name")
+                rec = self.store.set_thumbnail(parts[2], parts[3], self.read_body(MAX_THUMB + 1))
+                if not rec:
+                    return self.error(404, "no such revision")
+                url = f"/api/models/{urllib.parse.quote(parts[2], safe='')}/{rec['rev']}/thumbnail"
+                return self.send_json({"thumbnail": url}, 201)
+            if parts[:2] == ["api", "models"] and len(parts) == 3:
+                filename, data, message = parse_upload(self.headers, self.read_body(), query)
+                rec, created = self.store.add(parts[2], filename or "", data, message)
+                return self.send_json(rec, 201 if created else 200)
+            if parts == ["api", "themes", "import"]:
+                try:
+                    body = json.loads(self.read_body(MAX_META) or b"null")
+                except ValueError:
+                    raise BadRequest("send JSON")
+                status, out = self.server.themes.import_(body)
+                return self.send_json(out, status)
+            if parts == ["api", "exports"]:
+                url = self.store.add_export(query.get("filename", "part.stl"), self.read_body())
+                host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
+                return self.send_json({"url": f"http://{host}{url}", "path": url}, 201)
+            return self.error(404, "not found")
+        except BadRequest as e:
+            return self.error(400, str(e))
+
+
+def make_server(addr, data_dir):
+    httpd = ThreadingHTTPServer(addr, Handler)
+    httpd.store = Store(data_dir)
+    httpd.themes = Themes(data_dir)
+    httpd.quiet = True
+    return httpd
+
+
+def main():
+    ap = argparse.ArgumentParser(description="fc-viewer server")
+    ap.add_argument("--host", default=os.environ.get("FC_VIEWER_HOST", "127.0.0.1"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("FC_VIEWER_PORT", "8642")))
+    ap.add_argument("--data", default=os.environ.get("FC_VIEWER_DATA", os.path.join(ROOT, "data")))
+    a = ap.parse_args()
+    for d in VENDOR.values():
+        if not os.path.isdir(d):
+            raise SystemExit(f"missing {d}: run `npm ci --ignore-scripts` first")
+    httpd = make_server((a.host, a.port), a.data)
+    httpd.quiet = False
+    print(f"fc-viewer: serving http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port}/  (data: {a.data})", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1016 @@
+// fc-viewer front end: model register -> viewer (tree, section, explode, compare, send to slicer,
+// reorient, measure, pivot, navigator, themes, thumbnails).
+import * as THREE from 'three';
+import { Viewer3D, STATUS_COLORS } from './lib/viewer3d.js';
+import { loadModel, exportMeshes } from './lib/loader.js';
+import { partKeys, signature, diffParts } from './lib/compare.js';
+import { slicerUrl, exportFilename, toBinaryStl, EXPORT_TESSELLATION } from './lib/slicer.js';
+import { BUILTIN, THEME_VARS, parseThemeText, vscodeToTheme } from './lib/theme.js';
+import { IDENTITY, rotate90, layFaceDown, isIdentity, validOrientation } from './lib/orient.js';
+import { KEYS, VIEWS, NAV_SCALE, pickCube, drawNavCube } from './lib/navcube.js';
+import { orbitAbout } from './lib/controls.js';
+import { MeasureTool, topologyOf } from './lib/measuretool.js';
+import { faceInfo } from './lib/measure.js';
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const h = (tag, attrs = {}, ...kids) => {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'html') el.innerHTML = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) el.append(c instanceof Node ? c : String(c));
+  return el;
+};
+const ICON = {
+  eye: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 8s2.6-4.5 7-4.5S15 8 15 8s-2.6 4.5-7 4.5S1 8 1 8z"/><circle cx="8" cy="8" r="2"/></svg>',
+  eyeOff: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 8s2.6-4.5 7-4.5S15 8 15 8s-2.6 4.5-7 4.5S1 8 1 8z" opacity=".45"/><path d="M2 14L14 2"/></svg>',
+  iso: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="1.6" fill="currentColor"/></svg>',
+};
+
+function ago(t) {
+  const s = Date.now() / 1000 - t;
+  if (s < 90) return 'just now';
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  if (s < 86400 * 60) return `${Math.round(s / 86400)} days ago`;
+  return new Date(t * 1000).toLocaleDateString();
+}
+const fmtDate = (t) => new Date(t * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+
+function toast(msg, ms = 4500) {
+  document.querySelectorAll('.toast').forEach((t) => t.remove());
+  const t = h('div', { class: 'toast', html: msg });
+  document.body.append(t);
+  if (ms) setTimeout(() => t.remove(), ms);
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j;
+}
+
+// ---- themes -------------------------------------------------------------------
+// choice: 'auto' (follow the system), 'light', 'dark', or 'custom' (an imported VS Code theme)
+// or 'srv:<id>' (a theme imported from an extension URL and cached by the server in data/themes/)
+const THEME_KEY = 'fc-viewer.theme', CUSTOM_KEY = 'fc-viewer.customTheme', SRV_KEY = 'fc-viewer.serverTheme';
+let serverThemes = [];  // [{id, name, type, extension}] from GET /api/themes
+const systemDark = () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+const themeChoice = () => localStorage.getItem(THEME_KEY) || 'auto';
+function customTheme() {
+  try { const t = JSON.parse(localStorage.getItem(CUSTOM_KEY) || 'null'); return t && t.vars ? t : null; } catch { return null; }
+}
+function activeTheme() {
+  const choice = themeChoice();
+  const custom = customTheme();
+  if (choice === 'custom' && custom) return custom;
+  if (choice.startsWith('srv:')) {
+    try { const t = JSON.parse(localStorage.getItem(SRV_KEY) || 'null'); if (t?.id === choice.slice(4) && t.vars) return t; } catch { /* fall through */ }
+  }
+  const type = choice === 'light' || choice === 'dark' ? choice : systemDark() ? 'dark' : 'light';
+  return { name: type, type, vars: BUILTIN[type] };
+}
+function applyTheme() {
+  const t = activeTheme();
+  const root = document.documentElement;
+  for (const k of THEME_VARS) root.style.setProperty(k, t.vars[k] || BUILTIN[t.type][k]);
+  root.dataset.theme = t.type;
+  root.style.colorScheme = t.type;
+  renderThemeCtl();
+  current?.viewer?.render();
+}
+function setThemeChoice(c) { localStorage.setItem(THEME_KEY, c); applyTheme(); }
+async function useServerTheme(id) {
+  const rec = await api(`/api/themes/${encodeURIComponent(id)}`);
+  const t = { ...vscodeToTheme(rec), id };  // mapped exactly like a file import
+  localStorage.setItem(SRV_KEY, JSON.stringify(t));
+  setThemeChoice('srv:' + id);
+  return t;
+}
+async function loadServerThemes() {
+  try { serverThemes = (await api('/api/themes')).themes || []; } catch { serverThemes = []; }
+  renderThemeCtl();
+}
+
+// "Import theme from URL…": the server fetches the extension's .vsix; if it holds several themes, pick one here
+function themeUrlDialog() {
+  const dlg = h('dialog', { class: 'theme-url-dlg' });
+  const input = h('input', { type: 'url', class: 'theme-url', placeholder: 'https://vscodethemes.com/e/publisher.extension/theme  or  publisher.extension', spellcheck: false });
+  const status = h('div', { class: 'theme-url-status' });
+  const list = h('div', { class: 'theme-url-list' });
+  const go = h('button', { class: 'btn', type: 'submit' }, 'Fetch');
+  const cancel = h('button', { class: 'btn ghost', type: 'button', onclick: () => dlg.close() }, 'Cancel');
+  let pending = null;  // {url, choose}
+  const finish = async (body) => {
+    const t = await api('/api/themes/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    await loadServerThemes();
+    await useServerTheme(t.id);
+    dlg.close();
+    toast(`Theme “${escapeHtml(t.name)}” imported (${t.type}) from ${escapeHtml(t.source.extension)}`);
+  };
+  const form = h('form', { method: 'dialog', onsubmit: async (e) => {
+    e.preventDefault();
+    go.disabled = true;
+    try {
+      if (pending) {
+        const picked = list.querySelector('input[name=theme-pick]:checked');
+        if (!picked) { status.textContent = 'Pick a theme.'; return; }
+        status.textContent = 'Importing…';
+        return await finish({ url: pending.url, theme: Number(picked.value) });
+      }
+      status.textContent = 'Fetching the extension…';
+      const url = input.value.trim();
+      const r = await api('/api/themes/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
+      if (!r.choose) { await loadServerThemes(); await useServerTheme(r.id); dlg.close(); toast(`Theme “${escapeHtml(r.name)}” imported (${r.type})`); return; }
+      pending = { url, choose: r.choose };
+      list.replaceChildren(...r.choose.map((t) => h('label', { class: 'theme-pick' },
+        h('input', { type: 'radio', name: 'theme-pick', value: t.index, checked: t.index === r.preselect }),
+        ` ${t.label} `, h('span', { class: 'muted' }, t.uiTheme))));
+      status.textContent = `${r.extension} has ${r.choose.length} themes. ` +
+        (r.preselect != null ? `Preselected “${r.choose[r.preselect].label}” (matched the URL's theme slug by ${r.matched}).` : 'Pick one.');
+      input.disabled = true;
+      go.textContent = 'Import';
+    } catch (err) { status.textContent = 'Import failed: ' + err.message; }
+    finally { go.disabled = false; }
+  } }, h('h3', {}, 'Import theme from URL'),
+  h('p', { class: 'muted' }, 'A vscodethemes.com, Marketplace or Open VSX link, or publisher.extension. The server downloads the extension (Open VSX first, then the Marketplace), reads only its theme JSON, and keeps a copy in data/themes/ so it works offline.'),
+  input, list, status, h('div', { class: 'dlg-btns' }, cancel, go));
+  dlg.append(form);
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+  input.focus();
+}
+function renderThemeCtl() {
+  const el = $('#theme-ctl');
+  if (!el) return;
+  const choice = themeChoice(), custom = customTheme();
+  const file = h('input', { type: 'file', accept: '.json,.jsonc,application/json', hidden: true, onchange: async () => {
+    const f = file.files[0];
+    if (!f) return;
+    try {
+      const t = vscodeToTheme(parseThemeText(await f.text()));
+      localStorage.setItem(CUSTOM_KEY, JSON.stringify(t));
+      setThemeChoice('custom');
+      toast(`Theme “${escapeHtml(t.name)}” imported (${t.type})`);
+    } catch (err) { toast('Theme import failed: ' + escapeHtml(err.message)); }
+  } });
+  const opt = (v, label) => h('option', { value: v, selected: choice === v }, label);
+  const sel = h('select', { class: 'theme-sel', title: 'Theme', onchange: (e) => {
+    if (e.target.value === 'import') { e.target.value = choice; file.click(); return; }
+    if (e.target.value === 'import-url') { e.target.value = choice; themeUrlDialog(); return; }
+    if (e.target.value === 'forget') { localStorage.removeItem(CUSTOM_KEY); setThemeChoice('auto'); return; }
+    if (e.target.value === 'forget-srv') {
+      const id = choice.slice(4), name = activeTheme().name;
+      e.target.value = choice;
+      if (!confirm(`Delete the cached theme “${name}”?`)) return;
+      api(`/api/themes/${encodeURIComponent(id)}`, { method: 'DELETE' }).then(() => {
+        localStorage.removeItem(SRV_KEY); localStorage.setItem(THEME_KEY, 'auto'); loadServerThemes(); applyTheme();
+      }, (err) => toast('Delete failed: ' + escapeHtml(err.message)));
+      return;
+    }
+    if (e.target.value.startsWith('srv:')) {
+      const v = e.target.value; e.target.value = choice;
+      useServerTheme(v.slice(4)).catch((err) => toast('Theme failed: ' + escapeHtml(err.message)));
+      return;
+    }
+    setThemeChoice(e.target.value);
+  } },
+  opt('auto', `Auto (${systemDark() ? 'dark' : 'light'})`), opt('light', 'Light'), opt('dark', 'Dark'),
+  custom ? opt('custom', custom.name) : null,
+  serverThemes.length ? h('optgroup', { label: 'Imported from URL' }, ...serverThemes.map((t) => opt('srv:' + t.id, `${t.name} (${t.type})`))) : null,
+  h('option', { value: 'import' }, 'Import VS Code theme file…'),
+  h('option', { value: 'import-url' }, 'Import theme from URL…'),
+  custom ? h('option', { value: 'forget' }, `Remove “${custom.name}”`) : null,
+  choice.startsWith('srv:') && serverThemes.some((t) => 'srv:' + t.id === choice) ? h('option', { value: 'forget-srv' }, `Delete cached “${activeTheme().name}”`) : null);
+  const toggle = h('button', { class: 'btn ghost theme-toggle', title: 'Light / dark', 'aria-label': 'toggle light or dark theme',
+    onclick: () => setThemeChoice(activeTheme().type === 'dark' ? 'light' : 'dark') }, activeTheme().type === 'dark' ? '☀' : '☾');
+  el.replaceChildren(toggle, sel, file);
+}
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
+window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (themeChoice() === 'auto') applyTheme(); else renderThemeCtl(); });
+
+// ---- routing ----------------------------------------------------------------
+// #/                         register of names
+// #/m/<name>[/<rev>]         one revision
+// #/m/<name>/<a>..<b>[?side|overlay]  compare
+let current = null;
+
+function parseHash() {
+  const [path, q] = location.hash.replace(/^#/, '').split('?');
+  const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+  if (parts[0] !== 'm' || !parts[1]) return { page: 'home' };
+  const r = parts[2] || 'latest';
+  const m = /^(\d+)\.\.(\d+)$/.exec(r);
+  if (m) return { page: 'model', name: parts[1], a: +m[1], b: +m[2], mode: q === 'overlay' ? 'overlay' : 'side' };
+  return { page: 'model', name: parts[1], rev: r };
+}
+
+function go(hash) { if (location.hash !== hash) location.hash = hash; else route(); }
+const modelHash = (name, rev) => `#/m/${encodeURIComponent(name)}/${rev}`;
+
+async function route() {
+  const r = parseHash();
+  if (r.page === 'home') { current?.destroy?.(); current = null; return renderHome(); }
+  if (!(current instanceof ModelPage) || current.name !== r.name) {
+    current?.destroy?.();
+    current = new ModelPage(r.name);
+  }
+  current.show(r);
+}
+
+// ---- home -------------------------------------------------------------------
+async function renderHome() {
+  document.title = 'fc-viewer';
+  $('#crumbs').replaceChildren(h('h1', {}, 'Models'));
+  $('#bar-right').replaceChildren();
+  const app = $('#app');
+  const page = h('div', { class: 'home' },
+    h('h2', {}, 'Models'),
+    h('p', { class: 'lede' }, 'Every push of a name is its next revision. Open one to inspect the assembly, or compare two revisions.'));
+  app.replaceChildren(page);
+  let models = [];
+  try { models = (await api('/api/models')).models; } catch (e) { page.append(h('p', { class: 'err' }, e.message)); }
+  if (!models.length) page.append(h('p', { class: 'empty' }, 'No models yet. Push one below or with curl.'));
+  else {
+    page.append(h('table', { class: 'register' },
+      h('thead', {}, h('tr', {}, ['', 'Name', 'Rev', 'Latest change', 'Pushed', 'Type'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, models.map((m, i) => h('tr', { class: 'row', style: `animation-delay:${i * 40}ms`, onclick: () => go(modelHash(m.name, 'latest')) },
+        h('td', { class: 'thumb' }, m.thumbnail
+          ? h('img', { src: m.thumbnail, alt: '', loading: 'lazy', width: 72, height: 72, onerror: (e) => e.target.replaceWith(h('span', { class: 'nothumb' })) })
+          : h('span', { class: 'nothumb', title: 'no thumbnail yet: open it once' })),
+        h('td', { class: 'name' }, m.name),
+        h('td', { class: 'mono' }, `r${m.latest.rev}`),
+        h('td', { class: 'msg' }, m.latest.message || h('span', { class: 'mono' }, m.latest.filename)),
+        h('td', { class: 'mono', title: fmtDate(m.latest.created) }, ago(m.latest.created)),
+        h('td', {}, h('span', { class: 'ext' }, m.latest.ext)))))));
+  }
+  page.append(pushForm(models));
+}
+
+function pushForm(models) {
+  const name = h('input', { name: 'name', list: 'names', placeholder: 'demo-assembly', required: true });
+  const file = h('input', { type: 'file', name: 'file', accept: '.step,.stp,.fcstd,.FCStd,.iges,.igs,.brep,.brp,.stl', required: true });
+  const msg = h('input', { name: 'message', placeholder: 'what changed' });
+  const form = h('form', { class: 'push' },
+    h('h3', {}, 'Push a revision'),
+    h('label', {}, 'name', name, h('datalist', { id: 'names' }, models.map((m) => h('option', { value: m.name })))),
+    h('label', {}, 'file', file),
+    h('label', {}, 'message', msg),
+    h('button', { class: 'btn primary', type: 'submit' }, 'Push'),
+    h('div', { class: 'hint', html: `or drop a file here · from a script: <code>curl --data-binary @part.step "${location.origin}/api/models/&lt;name&gt;?filename=part.step&amp;message=..."</code>` }));
+  file.addEventListener('change', () => { if (!name.value && file.files[0]) name.value = file.files[0].name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9 ._()+-]/g, '-'); });
+  form.addEventListener('dragover', (e) => { e.preventDefault(); form.classList.add('drag'); });
+  form.addEventListener('dragleave', () => form.classList.remove('drag'));
+  form.addEventListener('drop', (e) => {
+    e.preventDefault(); form.classList.remove('drag');
+    if (e.dataTransfer.files[0]) { file.files = e.dataTransfer.files; file.dispatchEvent(new Event('change')); }
+  });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = file.files[0];
+    const q = new URLSearchParams({ filename: f.name, message: msg.value });
+    try {
+      const r = await api(`/api/models/${encodeURIComponent(name.value.trim())}?${q}`, { method: 'POST', body: f });
+      toast(r.unchanged ? `identical to r${r.rev}: nothing new stored` : `stored as r${r.rev}`);
+      go(modelHash(name.value.trim(), r.rev));
+    } catch (err) { toast('push failed: ' + err.message); }
+  });
+  return form;
+}
+
+// ---- model page ---------------------------------------------------------------
+const modelCache = new Map(); // "name/rev" -> Promise<model>
+
+function getModel(name, rec, onProgress) {
+  const k = `${name}/${rec.rev}`;
+  if (!modelCache.has(k)) {
+    const p = (async () => {
+      const t0 = performance.now();
+      const r = await fetch(`/api/models/${encodeURIComponent(name)}/${rec.rev}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      const model = await loadModel(bytes, rec.ext, onProgress);
+      model.rev = rec.rev; model.rec = rec; model.name = name;
+      model.loadMs = Math.round(performance.now() - t0);
+      console.info(`loaded ${k} in ${model.loadMs} ms`);
+      return model;
+    })();
+    p.catch(() => modelCache.delete(k));
+    modelCache.set(k, p);
+  }
+  return modelCache.get(k);
+}
+
+class ModelPage {
+  constructor(name) {
+    this.name = name;
+    this.revs = [];
+    this.selected = null; // node
+    this.isolated = null;
+    this.expanded = new Set();
+    this.filter = '';
+    this.root = h('div', { class: 'viewer' });
+    this.side = h('aside', { class: 'side' });
+    this.stage = h('section', { class: 'stage' });
+    this.root.append(this.side, this.stage);
+    $('#app').replaceChildren(this.root);
+    this.viewer = new Viewer3D(this.stage);
+    this.viewer.onPick = (node, slot, e, best) => this.pick(node, slot, e, best);
+    this.viewer.onClick = (e, best) => this.toolClick(e, best);
+    this.viewer.onFrame = () => this.frame();
+    this.tool = null; // 'measure' | 'pivot' | 'layflat'
+    this.orientation = IDENTITY;
+    this.measure = new MeasureTool(this.viewer, (msg) => { if (msg) toast(escapeHtml(msg), 4000); this.renderOverlays(); });
+    this.overlays = h('div');
+    this.labels = h('div', { class: 'mlabels' });
+    this.pivotMark = h('div', { class: 'pivot-mark', title: 'orbit pivot' });
+    this.nav = h('canvas', { class: 'navcube', title: 'Click a face, edge or corner for that view; drag to orbit' });
+    this.stage.append(this.overlays, this.labels, this.pivotMark, this.nav);
+    this.bindNavCube();
+    this.keys = (e) => this.onKey(e);
+    document.addEventListener('keydown', this.keys);
+    window.__viewer = this; // for headless checks
+  }
+
+  destroy() {
+    this.destroyed = true;
+    clearTimeout(this.thumbTimer);
+    document.removeEventListener('keydown', this.keys);
+    this.measure.dispose();
+    this.viewer.controls.dispose();
+    this.viewer.renderer.dispose();
+  }
+
+  // ---- tools: measure, pivot, lay flat ----------------------------------------------
+  setTool(t) {
+    this.tool = this.tool === t ? null : t;
+    if (this.tool !== 'measure') this.measure.pending = null;
+    this.stage.classList.toggle('picking', !!this.tool);
+    this.measure.redraw();
+    this.renderOverlays();
+  }
+
+  toolClick(e, best) {
+    if (e.altKey || this.tool === 'pivot') {
+      if (!best) { toast('Click on the model to set the pivot', 2500); return true; }
+      this.viewer.setPivot(best.hit.point);
+      if (this.tool === 'pivot') this.setTool(null); else this.renderOverlays();
+      return true;
+    }
+    if (this.tool === 'measure') { this.measure.click(e, best); return true; }
+    if (this.tool === 'layflat') {
+      if (!best) { toast('Click a flat face of the model', 2500); return true; }
+      this.layFlat(best);
+      return true;
+    }
+    return false;
+  }
+
+  onKey(e) {
+    if (e.target.closest?.('input, select, textarea') || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (KEYS[e.key] && !e.shiftKey) { this.viewer.view(KEYS[e.key]); return; }
+    if (e.key === 'Escape') {
+      if (this.tool === 'measure' && (this.measure.results.length || this.measure.pending)) this.measure.clear();
+      else if (this.tool) this.setTool(null);
+      return;
+    }
+    if (e.key === 'f' || e.key === 'F') this.viewer.fit(null, this.isolated ? this.twins(this.isolated) : null);
+    else if (e.key === 'm' || e.key === 'M') this.setTool('measure');
+    else if (e.key === 'p' || e.key === 'P') this.setTool('pivot');
+  }
+
+  // per frame: the pivot marker, measurement labels and the navigator follow the camera
+  frame() {
+    const v = this.viewer;
+    const c = v.controls;
+    const at = c.pivotLocked ? v.project(c.target, 0) : null;
+    this.pivotMark.hidden = !at;
+    if (at) this.pivotMark.style.transform = `translate(${at[0]}px, ${at[1]}px)`;
+    const els = [];
+    const dot = (p, slot, cls = '') => { const q = v.project(p, slot); return q ? h('div', { class: 'mdot ' + cls, style: `transform:translate(${q[0]}px,${q[1]}px)` }) : null; };
+    const placed = []; // label boxes so far: labels that would overlap are stacked downward
+    this.measure.results.forEach((r, i) => {
+      const q = v.project(r.anchor, r.slotIndex);
+      if (r.kind === 'distance') els.push(dot(r.a, r.slotIndex), dot(r.b, r.slotIndex));
+      if (r.center) els.push(dot(r.center, r.slotIndex, 'centre'));
+      if (!q) return;
+      const t = MeasureTool.text(r);
+      let [x, y] = q;
+      while (placed.some(([px, py]) => Math.abs(px - x) < 120 && Math.abs(py - y) < 21)) y += 22;
+      placed.push([x, y]);
+      els.push(h('div', { class: 'mlabel', style: `transform:translate(${x}px,${y}px)` }, h('b', {}, `${i + 1}`), ' ', t.main));
+    });
+    if (this.measure.pending) els.push(dot(this.measure.pending.point, this.measure.pending.slotIndex, 'pending'));
+    this.labels.replaceChildren(...els.filter(Boolean));
+    this.drawNav();
+  }
+
+  // ---- the navigator (after OrcaSlicer's 3D Navigator) -------------------------------------
+  navBasis() {
+    const q = this.viewer.camera.quaternion;
+    const vec = (x, y, z) => new THREE.Vector3(x, y, z).applyQuaternion(q).toArray();
+    return { right: vec(1, 0, 0), up: vec(0, 1, 0), back: vec(0, 0, 1) };
+  }
+
+  drawNav() {
+    const css = 128, dpr = Math.min(window.devicePixelRatio || 1, 2), px = Math.round(css * dpr);
+    const cv = this.nav;
+    if (cv.width !== px) { cv.width = cv.height = px; cv.style.width = cv.style.height = css + 'px'; }
+    const dark = document.documentElement.dataset.theme === 'dark';
+    // Orca: faces 0.77 grey (light) / 0.23 (dark), hover F0A060 at half alpha; axes X red, Y green, Z blue
+    drawNavCube(cv.getContext('2d'), this.navBasis(), px, {
+      face: dark ? '#3b3b3b' : '#c4c4c4', faceEdge: dark ? '#565656' : '#a3a3a3', text: dark ? '#e0e0e0' : '#333333',
+      hover: 'rgba(240,160,96,.55)', x: '#e5484d', y: '#2f9e5a', z: '#3e63dd',
+    }, this.navHover);
+  }
+
+  bindNavCube() {
+    const cv = this.nav;
+    const toCube = (e) => {
+      const r = cv.getBoundingClientRect(), s = r.width * NAV_SCALE;
+      return [(e.clientX - r.left - r.width / 2) / s, -(e.clientY - r.top - r.height / 2) / s];
+    };
+    let drag = null;
+    cv.addEventListener('pointermove', (e) => {
+      if (drag) {
+        const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+        if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+        if (drag.moved) {
+          drag.x = e.clientX; drag.y = e.clientY;
+          orbitAbout(this.viewer.camera, this.viewer.controls.target, -dx * 0.012, dy * 0.012);
+          this.viewer.controls.changed();
+        }
+        return;
+      }
+      const hov = pickCube(this.navBasis(), toCube(e));
+      if (String(hov) !== String(this.navHover)) { this.navHover = hov; this.viewer.render(); }
+    });
+    cv.addEventListener('pointerleave', () => { if (!drag) { this.navHover = null; this.viewer.render(); } });
+    cv.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      drag = { x: e.clientX, y: e.clientY, moved: false };
+      cv.setPointerCapture?.(e.pointerId);
+      e.preventDefault();
+    });
+    cv.addEventListener('pointerup', (e) => {
+      const d = drag; drag = null;
+      if (!d || d.moved) return;
+      const dir = pickCube(this.navBasis(), toCube(e));
+      if (dir) this.viewer.view(dir);
+    });
+  }
+
+  // ---- orientation ------------------------------------------------------------------
+  async setOrientation(q, save = true) {
+    this.orientation = q;
+    this.measure.clear();
+    this.viewer.setOrientation(q);
+    this.viewer.fit();
+    this.renderOverlays();
+    if (!save) return;
+    try {
+      await api(`/api/models/${encodeURIComponent(this.name)}/meta`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orientation: isIdentity(q) ? null : q }) });
+      // the server drops the stale rendered thumbnails; render this revision's again
+      for (const r of this.revs) if (r.thumbnail === 'rendered') r.thumbnail = null;
+      this.scheduleThumbnail();
+    } catch (e) { toast('Could not save the orientation: ' + escapeHtml(e.message)); }
+  }
+
+  layFlat(best) {
+    const mesh = best.hit.object, src = mesh.userData.src;
+    let n = null;
+    const topo = src.faces ? topologyOf(src) : null;
+    if (topo) {
+      const f = faceInfo(src.positions, src.normals, src.index, topo, topo.triFace[best.hit.faceIndex]);
+      if (f.kind !== 'plane') { toast('That face is not flat: pick a flat face to lay down', 3000); return; }
+      n = new THREE.Vector3(...f.normal);
+    } else n = best.hit.face.normal.clone();
+    n.applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld)).normalize();
+    this.setTool(null);
+    this.setOrientation(layFaceDown(this.orientation, n.toArray()));
+  }
+
+  // ---- thumbnails ----------------------------------------------------------------------
+  // after a revision is shown, render a fixed iso PNG and store it, unless it has one
+  scheduleThumbnail() {
+    const rec = this.rec;
+    if (this.compare || !rec || rec.thumbnail === 'rendered') return;
+    clearTimeout(this.thumbTimer);
+    this.thumbTimer = setTimeout(async () => {
+      if (this.destroyed || this.rec !== rec || this.compare || this.busy) return;
+      try {
+        const blob = await this.viewer.thumbnail(256);
+        if (!blob) return;
+        await api(`/api/models/${encodeURIComponent(this.name)}/${rec.rev}/thumbnail`, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: blob });
+        rec.thumbnail = 'rendered';
+        window.__thumbnailPosted = `${this.name}/${rec.rev}`;
+      } catch (e) { console.warn('thumbnail', e); }
+    }, 1500);
+  }
+
+  async show(r) {
+    const token = (this.token = {});
+    this.busy = true;
+    try { await this.showInner(r, token); } finally { if (token === this.token) this.busy = false; }
+  }
+
+  async showInner(r, token) {
+    try {
+      const info = await api(`/api/models/${encodeURIComponent(this.name)}`);
+      this.revs = info.revisions;
+      const q = info.meta?.orientation;
+      this.orientation = validOrientation(q) ? q : IDENTITY;
+      this.viewer.orientation = this.orientation.slice();
+    } catch (e) {
+      $('#app').replaceChildren(h('p', { class: 'err' }, `${this.name}: ${e.message}`));
+      return;
+    }
+    const recOf = (rev) => (rev === 'latest' ? this.revs[this.revs.length - 1] : this.revs.find((x) => x.rev === +rev));
+    this.compare = r.a ? { a: recOf(r.a), b: recOf(r.b), mode: r.mode } : null;
+    this.rec = this.compare ? this.compare.b : recOf(r.rev);
+    if (!this.rec || (this.compare && !this.compare.a)) return this.stageError('no such revision');
+    this.renderBar();
+    const wanted = this.compare ? [this.compare.a, this.compare.b] : [this.rec];
+    const progress = h('div', { class: 'loading' }, h('div', { class: 'box' },
+      h('div', { class: 'lbl' }, `Loading ${wanted.map((x) => 'r' + x.rev).join(' + ')} · ${wanted.map((x) => x.filename).join(', ')}`),
+      h('div', { class: 'meter' }, h('i'))));
+    const showProgress = !wanted.every((x) => this.loaded?.some((m) => m.rev === x.rev));
+    if (showProgress) this.stage.append(progress);
+    const counts = wanted.map(() => [0, 1]);
+    const onProg = (i) => (d, t) => {
+      counts[i] = [d, t];
+      const done = counts.reduce((s, c) => s + c[0], 0), tot = counts.reduce((s, c) => s + c[1], 0);
+      $('i', progress).style.width = `${Math.round((100 * done) / Math.max(tot, 1))}%`;
+      $('.lbl', progress).textContent = `Tessellating ${done} / ${tot} shapes`;
+    };
+    let models;
+    try {
+      models = await Promise.all(wanted.map((rec, i) => getModel(this.name, rec, onProg(i))));
+    } catch (e) {
+      progress.remove();
+      return this.stageError(e.message);
+    }
+    progress.remove();
+    if (token !== this.token) return;
+    const modeChanged = (this.compare ? 'cmp' : 'single') !== (this.loadedMode && this.loadedMode !== 'single' ? 'cmp' : 'single');
+    const sameSet = this.loaded && this.loaded.length === models.length && this.loaded.every((m, i) => m === models[i]) && this.loadedMode === (this.compare?.mode || 'single');
+    this.loaded = models;
+    for (const m of models) linkParents(m.roots);
+    this.loadedMode = this.compare?.mode || 'single';
+    if (!sameSet) {
+      this.isolated = null;
+      // start from Show all / As saved: models are cached across pages and revisions, and an
+      // isolate or hide left on them would otherwise come back with no banner to undo it
+      for (const m of models) this.applyShowAll(m, m.showAll ?? true);
+      this.viewer.setModels(models, this.compare ? this.compare.mode : 'single');
+      if (this.compare) this.computeDiff(); else this.diff = null;
+      this.styleCompare();
+      if (!this.framed || modeChanged) { this.viewer.fit(VIEWS.iso); this.framed = true; } else this.viewer.render();
+      this.selected = null;
+      this.measure.clear();
+    }
+    this.renderTree();
+    this.renderOverlays();
+    this.scheduleThumbnail();
+  }
+
+  stageError(msg) { this.stage.querySelectorAll('.err').forEach((e) => e.remove()); this.stage.append(h('p', { class: 'err' }, msg)); }
+
+  get primary() { return this.loaded?.[this.loaded.length - 1]; }
+
+  // ---- top bar ------------------------------------------------------------------
+  renderBar() {
+    document.title = `${this.name} · fc-viewer`;
+    const rec = this.rec;
+    $('#crumbs').replaceChildren(
+      h('h1', {}, this.name),
+      h('span', { class: 'meta', title: fmtDate(rec.created) },
+        this.compare ? `r${this.compare.a.rev} → r${this.compare.b.rev}` : `r${rec.rev} · ${rec.message || rec.filename} · ${ago(rec.created)}`));
+    const right = $('#bar-right');
+    if (this.compare) {
+      const opts = (sel) => this.revs.map((x) => h('option', { value: x.rev, selected: x.rev === sel.rev }, `r${x.rev}  ${x.message || x.filename}`.slice(0, 48)));
+      const sa = h('select', { title: 'older (A)', onchange: () => go(`${modelHash(this.name, `${sa.value}..${sb.value}`)}?${this.compare.mode}`) }, opts(this.compare.a));
+      const sb = h('select', { title: 'newer (B)', onchange: () => go(`${modelHash(this.name, `${sa.value}..${sb.value}`)}?${this.compare.mode}`) }, opts(this.compare.b));
+      const mode = (m) => h('button', { class: this.compare.mode === m ? 'on' : '', onclick: () => go(`${modelHash(this.name, `${this.compare.a.rev}..${this.compare.b.rev}`)}?${m}`) }, m === 'side' ? 'Side by side' : 'Overlay');
+      right.replaceChildren(
+        h('div', { class: 'cmp-pick' }, h('span', { class: 'tag' }, 'A'), sa, h('span', {}, '→'), h('span', { class: 'tag' }, 'B'), sb),
+        h('div', { class: 'seg' }, mode('side'), mode('overlay')),
+        h('button', { class: 'btn', onclick: () => go(modelHash(this.name, this.compare.b.rev)) }, 'Done'));
+    } else {
+      const revs = h('div', { class: 'revs' }, this.revs.map((x) => h('button', {
+        class: 'rev' + (x.rev === rec.rev ? ' on' : ''), title: `${x.message || ''}\n${x.filename} · ${fmtDate(x.created)}`,
+        onclick: () => go(modelHash(this.name, x.rev)) }, `r${x.rev}`)));
+      const prev = this.revs.filter((x) => x.rev < rec.rev).pop() || this.revs.find((x) => x.rev > rec.rev);
+      right.replaceChildren(revs,
+        h('button', { class: 'btn', disabled: !prev, title: prev ? `compare r${Math.min(prev.rev, rec.rev)} with r${Math.max(prev.rev, rec.rev)}` : 'only one revision',
+          onclick: () => go(`${modelHash(this.name, `${Math.min(prev.rev, rec.rev)}..${Math.max(prev.rev, rec.rev)}`)}?side`) }, 'Compare'));
+    }
+  }
+
+  // ---- visibility -----------------------------------------------------------------
+  applyShowAll(model, all = true) {
+    model.showAll = all;
+    const walk = (n) => { n.hidden = all ? false : !n.ownVisible; n.children.forEach(walk); };
+    model.roots.forEach(walk);
+  }
+
+  forEachModel(fn) { for (const m of this.loaded || []) fn(m); }
+
+  setShowAll(all) {
+    this.isolated = null;
+    this.forEachModel((m) => this.applyShowAll(m, all));
+    this.viewer.refresh();
+    this.renderTree(); this.renderOverlays();
+  }
+
+  // nodes in every loaded model that match a node (same key path in compare mode)
+  twins(node) {
+    if (!this.diff) return [node];
+    const key = this.diff.keyOf.get(node) ?? this.diff.groupKeyOf.get(node);
+    if (key === undefined) return [node];
+    return this.loaded.map((m) => m.byKey.get(key)).filter(Boolean);
+  }
+
+  toggleHidden(node) {
+    const hidden = !node.hidden;
+    for (const n of this.twins(node)) n.hidden = hidden;
+    this.viewer.refresh(); this.renderTree();
+  }
+
+  isolate(node) {
+    this.isolated = node;
+    const twins = new Set(this.twins(node));
+    this.forEachModel((m) => {
+      // hide the outermost nodes that hold none of the isolated ones; show everything else
+      const walk = (n, inside) => {
+        const here = inside || twins.has(n);
+        if (!here && !containsAny(n, twins)) { n.hidden = true; showAllUnder(n); return; }
+        n.hidden = false;
+        n.children.forEach((c) => walk(c, here));
+      };
+      m.roots.forEach((r) => walk(r, false));
+    });
+    this.viewer.refresh();
+    this.viewer.fit(null, [...twins]);
+    this.renderTree(); this.renderOverlays();
+  }
+
+  // ---- selection --------------------------------------------------------------------
+  pick(node, slot, e) {
+    if (!node) { this.select(null); return; }
+    this.select(node, true);
+  }
+
+  select(node, reveal = false) {
+    // in compare mode prefer the newer revision's twin, which is the one in the tree
+    if (node && this.diff) node = this.twins(node).find((t) => this.modelOf(t) === this.primary) || node;
+    this.selected = node;
+    const leaves = node ? this.twins(node).flatMap(leavesOf) : [];
+    this.viewer.select(leaves);
+    if (reveal && node) {
+      for (let p = node.parent; p; p = p.parent) this.expanded.add(p.id);
+    }
+    this.renderTree();
+    this.renderOverlays();
+    if (reveal && node) $(`.row-t[data-id="${node.id}"]`, this.side)?.scrollIntoView({ block: 'nearest' });
+  }
+
+  // ---- compare --------------------------------------------------------------------
+  computeDiff() {
+    const [a, b] = this.loaded;
+    const keyOf = new Map(), groupKeyOf = new Map();
+    for (const m of [a, b]) {
+      if (!m.sigs) {
+        m.sigs = new Map(); m.byKey = new Map(); m.keyOf = new Map();
+        for (const { key, node } of partKeys(m.roots)) {
+          node.outer.updateMatrixWorld(true);
+          m.sigs.set(key, signature(node.meshes, node.inner.matrixWorld.toArray()));
+          m.byKey.set(key, node); m.keyOf.set(node, key);
+        }
+        // groups get keys too, so hide/isolate can act on both sides
+        const walk = (nodes, prefix) => {
+          const seen = new Map();
+          for (const n of nodes) {
+            const c = (seen.get(n.label) ?? 0) + 1; seen.set(n.label, c);
+            const k = (prefix ? prefix + '/' : '') + n.label + (c > 1 ? '#' + c : '');
+            if (n.children.length) { m.byKey.set('group:' + k, n); m.groupKey = m.groupKey || new Map(); m.groupKey.set(n, 'group:' + k); walk(n.children, k); }
+          }
+        };
+        walk(m.roots, '');
+      }
+      for (const [n, k] of m.keyOf) keyOf.set(n, k);
+      for (const [n, k] of m.groupKey || []) groupKeyOf.set(n, k);
+    }
+    const status = diffParts(a.sigs, b.sigs);
+    const counts = { changed: 0, moved: 0, added: 0, removed: 0, same: 0 };
+    for (const s of status.values()) counts[s]++;
+    this.diff = { status, counts, keyOf, groupKeyOf, onlyChanges: this.diff?.onlyChanges ?? false };
+  }
+
+  statusOf(node) { return this.diff ? this.diff.status.get(this.diff.keyOf.get(node)) : null; }
+
+  styleCompare() {
+    if (!this.diff) { this.viewer.setStyle(0, null); this.viewer.paint(); return; }
+    const { onlyChanges } = this.diff;
+    const overlay = this.compare.mode === 'overlay';
+    this.loaded.forEach((m, i) => {
+      const style = new Map();
+      for (const p of m.parts) {
+        const st = this.statusOf(p);
+        if (!st) continue;
+        const isA = i === 0;
+        if (overlay && isA) { style.set(p, { color: st === 'removed' ? STATUS_COLORS.removed : 0x8f8a7d, ghost: st !== 'removed' }); continue; }
+        if (st === 'same') style.set(p, { color: STATUS_COLORS.same, ghost: onlyChanges });
+        else style.set(p, { color: STATUS_COLORS[st] });
+      }
+      this.viewer.setStyle(i, style);
+    });
+    this.viewer.paint();
+  }
+
+  // ---- tree -----------------------------------------------------------------------------
+  renderTree() {
+    const m = this.primary;
+    if (!m) return;
+    linkParents(m.roots);
+    const search = h('input', { placeholder: 'Filter parts', value: this.filter,
+      oninput: (e) => { this.filter = e.target.value; this.renderTreeBody(body); } });
+    const body = h('div', { class: 'tree' });
+    const allShown = m.showAll;
+    this.side.replaceChildren(
+      h('div', { class: 'side-head' }, search),
+      h('div', { class: 'side-tools' },
+        h('span', { class: 'count' }, `${m.parts.length} parts`),
+        h('button', { class: 'btn ghost', title: 'show every part', onclick: () => this.setShowAll(true) }, 'Show all'),
+        h('button', { class: 'btn ghost' + (allShown === false ? ' on' : ''), title: 'the visibility saved in the file', onclick: () => this.setShowAll(false) }, 'As saved'),
+        h('button', { class: 'btn ghost', title: 'collapse the tree', onclick: () => { this.expanded.clear(); this.renderTreeBody(body); } }, '−')),
+      body);
+    this.renderTreeBody(body);
+  }
+
+  renderTreeBody(body) {
+    const m = this.primary;
+    const f = this.filter.trim().toLowerCase();
+    const rows = [];
+    const matches = (n) => !f || n.label.toLowerCase().includes(f) || n.children.some(matches);
+    if (!this.expandedInit) {
+      this.expandedInit = true;
+      // open the first two levels
+      for (const r of m.roots) { this.expanded.add(r.id); for (const c of r.children) if (m.roots.length === 1) this.expanded.add(c.id); }
+    }
+    const walk = (n, depth, parentHidden) => {
+      if (!matches(n)) return;
+      const open = f ? true : this.expanded.has(n.id);
+      const isGroup = n.children.length > 0;
+      const off = n.hidden || parentHidden;
+      const st = this.statusOf(n);
+      const row = h('div', {
+        class: `row-t${isGroup ? ' group' : ''}${this.selected === n ? ' sel' : ''}${off ? ' off' : ''}`,
+        'data-id': n.id, style: `padding-left:${6 + depth * 14}px`, title: n.label,
+        onclick: () => this.select(this.selected === n ? null : n),
+        ondblclick: () => this.isolate(n),
+      },
+      h('span', { class: 'chev' + (open && isGroup ? ' open' : ''), onclick: (e) => {
+        e.stopPropagation(); if (!isGroup) return;
+        if (this.expanded.has(n.id)) this.expanded.delete(n.id); else this.expanded.add(n.id);
+        this.renderTreeBody(body);
+      } }, isGroup ? '▶' : ''),
+      st ? h('span', { class: 'dot', style: `background:var(--${st})`, title: st }) : null,
+      h('span', { class: 'lbl' }, n.label || '(unnamed)'),
+      isGroup ? h('span', { class: 'n' }, leavesOf(n).length) : null,
+      h('button', { class: 'ic', title: 'isolate (double-click the row)', html: ICON.iso, onclick: (e) => { e.stopPropagation(); this.isolate(n); } }),
+      h('button', { class: 'ic' + (n.hidden ? ' keep' : ''), title: n.hidden ? 'show' : 'hide', html: n.hidden ? ICON.eyeOff : ICON.eye,
+        onclick: (e) => { e.stopPropagation(); this.toggleHidden(n); } }));
+      rows.push(row);
+      if (isGroup && open) for (const c of n.children) walk(c, depth + 1, off);
+    };
+    for (const r of m.roots) walk(r, 0, false);
+    // parts only in the older revision
+    if (this.diff) {
+      const removed = [...this.diff.status].filter(([, s]) => s === 'removed').map(([k]) => this.loaded[0].byKey.get(k));
+      if (removed.length) {
+        rows.push(h('div', { class: 'section-lbl' }, `Removed since r${this.compare.a.rev}`));
+        for (const n of removed) if (matches(n)) rows.push(h('div', { class: 'row-t' + (this.selected === n ? ' sel' : ''), style: 'padding-left:24px', title: this.diff.keyOf.get(n),
+          onclick: () => this.select(this.selected === n ? null : n) },
+          h('span', { class: 'dot', style: 'background:var(--removed)' }), h('span', { class: 'lbl' }, n.label)));
+      }
+    }
+    body.replaceChildren(...rows);
+  }
+
+  // ---- overlays: toolbar, selection card, banners, legend ---------------------------------
+  renderOverlays() {
+    const v = this.viewer;
+    const els = [];
+    if (this.compare?.mode === 'side') {
+      els.push(h('div', { class: 'divider' }),
+        h('div', { class: 'slot-lbl', style: 'left:12px' }, `A · r${this.compare.a.rev} · ${this.compare.a.message || this.compare.a.filename}`),
+        h('div', { class: 'slot-lbl', style: 'left:calc(50% + 12px)' }, `B · r${this.compare.b.rev} · ${this.compare.b.message || this.compare.b.filename}`));
+    }
+    if (this.isolated) {
+      els.push(h('div', { class: 'banner' }, h('span', {}, `Isolated: ${this.isolated.label}`),
+        h('button', { class: 'btn', onclick: () => this.setShowAll(this.primary.showAll !== false) }, 'Show all')));
+    }
+    const right = h('div', { class: 'stack-right', style: this.compare?.mode === 'side' ? 'top:46px' : '' });
+    if (this.diff) {
+      const c = this.diff.counts;
+      right.append(h('div', { class: 'legend' },
+        ...['changed', 'moved', 'added', 'removed', 'same'].map((s) => h('div', { class: 'li' }, h('span', { class: 'dot', style: `background:var(--${s})` }), s, h('span', { class: 'num' }, c[s]))),
+        h('label', {}, h('input', { type: 'checkbox', checked: this.diff.onlyChanges, onchange: (e) => { this.diff.onlyChanges = e.target.checked; this.styleCompare(); } }), 'ghost unchanged')));
+    }
+    if (this.tool === 'measure') right.append(this.measurePanel());
+    if (right.childElementCount) els.push(right);
+    if (this.tool === 'pivot' || this.tool === 'layflat') {
+      els.push(h('div', { class: 'banner hint' }, h('span', {}, this.tool === 'pivot' ? 'Click the model to set the orbit pivot (or Alt+click any time)' : 'Click a flat face: the model turns so that face lies on the bed (−Z)'),
+        h('button', { class: 'btn', onclick: () => this.setTool(null) }, 'Cancel')));
+    }
+    // toolbars: views and tools below, cut / explode / orient above
+    const sec = v.section;
+    const secBtn = (ax) => h('button', { class: sec?.axis === ax ? 'on' : '', onclick: () => { v.setSection(ax ? { axis: ax, t: sec?.t ?? 0.5, flip: sec?.flip ?? false } : null); this.renderOverlays(); } }, ax ? ax.toUpperCase() : 'off');
+    const viewKey = Object.fromEntries(Object.entries(KEYS).map(([k, n]) => [n, k]));
+    const views = ['front', 'back', 'left', 'right', 'top', 'bottom', 'iso'];
+    const rot = (axis, sign) => h('button', { title: `turn the model ${sign > 0 ? '+' : '−'}90° about ${axis.toUpperCase()} (saved for this document)`,
+      onclick: () => this.setOrientation(rotate90(this.orientation, axis, sign)) }, `${axis.toUpperCase()}${sign > 0 ? '+' : '−'}`);
+    const locked = v.controls.pivotLocked;
+    els.push(h('div', { class: 'toolbars' },
+      h('div', { class: 'toolbar sub' },
+        h('div', { class: 'grp' }, 'section', h('div', { class: 'seg' }, secBtn(null), secBtn('x'), secBtn('y'), secBtn('z')),
+          sec ? h('input', { type: 'range', min: 0, max: 1, step: 0.002, value: sec.t, oninput: (e) => v.setSection({ ...v.section, t: +e.target.value }) }) : null,
+          sec ? h('button', { class: 'btn ghost', title: 'flip the side that is cut away', onclick: () => { v.setSection({ ...v.section, flip: !v.section.flip }); } }, '⇄') : null),
+        h('span', { class: 'sep' }),
+        h('div', { class: 'grp' }, 'explode', h('input', { type: 'range', min: 0, max: 1, step: 0.01, value: v.explode, oninput: (e) => v.setExplode(+e.target.value) })),
+        h('span', { class: 'sep' }),
+        h('div', { class: 'grp' }, 'orient', h('div', { class: 'seg' }, rot('x', 1), rot('x', -1), rot('y', 1), rot('y', -1), rot('z', 1), rot('z', -1)),
+          h('button', { class: 'btn ghost' + (this.tool === 'layflat' ? ' on' : ''), title: 'pick a flat face to lay on the bed', onclick: () => this.setTool('layflat') }, 'Lay flat'),
+          isIdentity(this.orientation) ? null : h('button', { class: 'btn ghost', title: 'back to the orientation in the file', onclick: () => this.setOrientation(IDENTITY) }, 'Reset'))),
+      h('div', { class: 'toolbar' },
+        h('div', { class: 'grp' },
+          h('button', { class: 'btn ghost', title: 'fit to view (F)', onclick: () => v.fit(null, this.isolated ? this.twins(this.isolated) : null) }, 'Fit'),
+          h('div', { class: 'seg views' }, views.map((n) => h('button', { title: `${n} view (${viewKey[n]})`, onclick: () => v.view(n) }, n)))),
+        h('span', { class: 'sep' }),
+        h('div', { class: 'grp' },
+          h('button', { class: 'btn ghost' + (this.tool === 'pivot' ? ' on' : ''), title: 'set the orbit pivot: click here, then on the model (or Alt+click, or P)', onclick: () => this.setTool('pivot') }, 'Pivot'),
+          locked ? h('button', { class: 'btn ghost', title: 'orbit about the centre of the model again', onclick: () => { v.setPivot(null); this.renderOverlays(); } }, 'Reset pivot') : null,
+          h('button', { class: 'btn ghost' + (this.tool === 'measure' ? ' on' : ''), title: 'measure (M); Esc clears', onclick: () => this.setTool('measure') }, 'Measure')),
+        h('span', { class: 'sep' }),
+        h('label', { class: 'grp chk' }, h('input', { type: 'checkbox', checked: v.edges, onchange: (e) => v.setEdges(e.target.checked) }), 'edges'))));
+    // selection card
+    const n = this.selected;
+    if (n) {
+      const path = [];
+      for (let p = n.parent; p; p = p.parent) path.unshift(p.label);
+      const leaves = this.twins(n).flatMap(leavesOf);
+      const tris = leavesOf(n).reduce((s, p) => s + p.meshes.reduce((t, m) => t + (m.index ? m.index.length : m.positions.length / 3) / 3, 0), 0);
+      const st = this.statusOf(n);
+      const model = this.modelOf(n);
+      els.push(h('div', { class: 'card' },
+        h('div', { class: 'k' }, n.children.length ? `group · ${leavesOf(n).length} parts` : 'part', st ? ` · ${st}` : '', model && this.compare ? ` · r${model.rev}` : ''),
+        h('h3', {}, n.label),
+        h('div', { class: 'path' }, path.join(' / ') || '—', ` · ${tris.toLocaleString()} triangles shown`),
+        h('div', { class: 'acts' },
+          h('button', { class: 'btn', onclick: () => this.isolate(n) }, 'Isolate'),
+          h('button', { class: 'btn', onclick: () => this.toggleHidden(n) }, n.hidden ? 'Show' : 'Hide'),
+          h('button', { class: 'btn', onclick: () => v.fit(null, leaves) }, 'Zoom'),
+          h('button', { class: 'btn primary', onclick: () => this.sendToSlicer(n, true) }, 'Send to slicer'),
+          h('button', { class: 'btn', onclick: () => this.sendToSlicer(n, false) }, 'Download STL')),
+        h('div', { class: 'note' }, 'Exports re-tessellate at 0.01 mm / 0.1 rad, in the part\'s own frame.')));
+    }
+    this.overlays.replaceChildren(...els);
+  }
+
+  measurePanel() {
+    const m = this.measure;
+    const mode = (k, label) => h('button', { class: m.mode === k ? 'on' : '', onclick: () => m.setMode(k) }, label);
+    const hint = m.mode === 'distance'
+      ? (m.pending ? 'Click the second point' : 'Click two points (snaps to vertices and hole centres)')
+      : 'Click an edge for its length, a circular edge or a cylinder for Ø';
+    return h('div', { class: 'mpanel' },
+      h('div', { class: 'mhead' }, h('span', { class: 'k' }, 'Measure'), h('div', { class: 'seg' }, mode('edge', 'Edge / Ø'), mode('distance', 'Distance'))),
+      h('div', { class: 'mhint' }, hint),
+      m.results.length ? h('ol', { class: 'mlist' }, m.results.map((r, i) => {
+        const t = MeasureTool.text(r);
+        return h('li', {}, h('div', { class: 'mmain' }, h('b', {}, `${i + 1}`), ' ', t.main,
+          h('button', { class: 'ic', title: 'remove', onclick: () => { m.results.splice(i, 1); m.redraw(); this.renderOverlays(); } }, '×')),
+        h('div', { class: 'msub' }, t.sub), h('div', { class: 'msub' }, r.title));
+      })) : null,
+      h('div', { class: 'mfoot' }, h('button', { class: 'btn ghost', onclick: () => m.clear(), disabled: !m.results.length && !m.pending }, 'Clear (Esc)'),
+        h('button', { class: 'btn ghost', onclick: () => this.setTool(null) }, 'Done')));
+  }
+
+  modelOf(node) {
+    let r = node; while (r.parent) r = r.parent;
+    return this.loaded.find((m) => m.roots.includes(r));
+  }
+
+  // ---- send to slicer --------------------------------------------------------------------
+  async exportStl(node) {
+    const model = this.modelOf(node);
+    const leaves = leavesOf(node);
+    const meshesOut = [];
+    // frame: a single part in its own frame; a group relative to the group
+    node.outer.updateMatrixWorld(true);
+    const groupInv = node.inner.matrixWorld.clone().invert();
+    const oriented = !isIdentity(this.orientation);
+    for (const p of leaves) {
+      const ms = await exportMeshes(p, EXPORT_TESSELLATION);
+      let mat;
+      if (oriented) {
+        // reoriented document: export as displayed, so "down" is the chosen face
+        mat = p.inner.matrixWorld.clone();
+      } else if (leaves.length === 1 && p === node) {
+        mat = p.partFrame ? new p.inner.matrix.constructor().fromArray(p.partFrame).invert() : null;
+      } else {
+        // undo the explode offsets: use the resting world matrix of each part relative to the group
+        mat = groupInv.clone().multiply(p.inner.matrixWorld);
+        if (p.partFrame === undefined) { /* STEP: meshes already in world coordinates */ }
+      }
+      meshesOut.push({ meshes: ms, matrix: mat ? mat.toArray() : null });
+    }
+    // centre on the bed: shift so the bounding box sits at the origin
+    const flat = [];
+    let tris = 0;
+    for (const { meshes, matrix } of meshesOut) for (const m of meshes) { flat.push({ ...m, matrix }); tris += (m.index ? m.index.length : m.positions.length / 3) / 3; }
+    const merged = mergeTransformed(flat);
+    const buf = toBinaryStl([merged]);
+    const filename = exportFilename(this.name, model.rev, node.label);
+    return { buf, filename, tris };
+  }
+
+  async sendToSlicer(node, toSlicer) {
+    const wasExploded = this.viewer.explode;
+    if (wasExploded) this.viewer.setExplode(0);
+    toast('Tessellating for print…', 0);
+    try {
+      const { buf, filename, tris } = await this.exportStl(node);
+      if (wasExploded) this.viewer.setExplode(wasExploded);
+      if (!toSlicer) {
+        const a = h('a', { href: URL.createObjectURL(new Blob([buf], { type: 'model/stl' })), download: filename });
+        document.body.append(a); a.click(); a.remove();
+        toast(`Downloaded ${filename} · ${tris.toLocaleString()} triangles`);
+        return;
+      }
+      const r = await api(`/api/exports?filename=${encodeURIComponent(filename)}`, { method: 'POST', body: buf });
+      const link = slicerUrl(r.url);
+      window.__lastSlicerLink = link;
+      toast(`Opening OrcaSlicer with ${filename} (${tris.toLocaleString()} triangles). Nothing happened? <a href="${r.url}" download>Download it</a> and use File → Import.`, 15000);
+      if (!window.__noSlicerLaunch) location.href = link;
+    } catch (e) {
+      if (wasExploded) this.viewer.setExplode(wasExploded);
+      toast('Export failed: ' + e.message);
+    }
+  }
+}
+
+// ---- helpers ------------------------------------------------------------------------------
+function linkParents(roots) {
+  const walk = (n, p) => { n.parent = p; n.children.forEach((c) => walk(c, n)); };
+  roots.forEach((r) => walk(r, null));
+}
+
+function leavesOf(n) {
+  if (!n.children.length) return n.kind === 'part' ? [n] : [];
+  return n.children.flatMap(leavesOf);
+}
+
+function showAllUnder(n) { for (const c of n.children) { c.hidden = false; showAllUnder(c); } }
+
+function containsAny(n, set) {
+  return n.children.some((c) => set.has(c) || containsAny(c, set));
+}
+
+// apply each mesh's matrix and merge into one {positions, index}; then move the
+// bounding box to sit centred on the origin with its bottom at z = 0
+function mergeTransformed(list) {
+  let nv = 0, ni = 0;
+  for (const m of list) { nv += m.positions.length; ni += m.index ? m.index.length : m.positions.length / 3; }
+  const positions = new Float32Array(nv), index = new Uint32Array(ni);
+  let vo = 0, io = 0;
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (const m of list) {
+    const e = m.matrix, p = m.positions, base = vo / 3;
+    for (let i = 0; i < p.length; i += 3) {
+      const x = p[i], y = p[i + 1], z = p[i + 2];
+      const v = e ? [e[0] * x + e[4] * y + e[8] * z + e[12], e[1] * x + e[5] * y + e[9] * z + e[13], e[2] * x + e[6] * y + e[10] * z + e[14]] : [x, y, z];
+      for (let k = 0; k < 3; k++) { positions[vo + k] = v[k]; if (v[k] < min[k]) min[k] = v[k]; if (v[k] > max[k]) max[k] = v[k]; }
+      vo += 3;
+    }
+    if (m.index) for (let i = 0; i < m.index.length; i++) index[io++] = m.index[i] + base;
+    else for (let i = 0; i < p.length / 3; i++) index[io++] = base + i;
+  }
+  const shift = [-(min[0] + max[0]) / 2, -(min[1] + max[1]) / 2, -min[2]];
+  for (let i = 0; i < positions.length; i += 3) for (let k = 0; k < 3; k++) positions[i + k] += shift[k];
+  return { positions, index };
+}
+
+// start (after every class above is defined)
+applyTheme();
+loadServerThemes();
+window.addEventListener('hashchange', route);
+route();

@@ -1,0 +1,411 @@
+# fc-viewer
+
+fc-viewer is a small self-hosted viewer for CAD files (FreeCAD `.FCStd` and STEP) with a
+revision history, meant for one person on a trusted LAN. It does three jobs:
+
+1. **Revisions.** Every push of a name becomes its next revision. You can pick any two
+   revisions and compare them side by side (with one shared camera) or overlaid, with
+   each part coloured as changed, moved, added, removed or the same.
+2. **Assemblies.** It shows the real nested tree of an `.FCStd` with decoded names, a
+   show/hide eye, isolate, a section plane and an exploded view. You can select a part
+   and **send it to OrcaSlicer** (or download it as STL).
+3. **Inspecting.** Six standard views plus iso, a view navigator like OrcaSlicer's, an
+   orbit pivot you can put anywhere on the model, a per-document orientation (turn it
+   ±90° or lay a face flat), and a Measure tool (distance, edge length,
+   diameter/radius). Light and dark themes, or an imported VS Code colour theme. The
+   model list shows a thumbnail of each.
+
+All CAD work (unzipping, tessellating, measuring) runs in the browser. The server is a
+small Python standard-library program that stores the files and their revisions.
+
+Status: a working prototype. It has no auth and no TLS.
+
+![The example assembly: a nested tree on the left, the model in the 3D view](docs/screens/02-assembly.png)
+
+## Requirements
+
+- Python 3 (standard library only)
+- Node.js and npm, only to install the pinned front-end packages
+- A browser with WebGL and Web Workers
+
+## Running it
+
+```sh
+./run.sh                 # then open http://localhost:8642
+```
+
+`run.sh` runs `npm ci --ignore-scripts` if `node_modules/` is missing. On the first run
+(no `data/store/` yet) it seeds the store with the two example models below. It then starts
+`python3 server.py`. Use `./run.sh --host 0.0.0.0` to serve the LAN, `--port N` to change
+the port and `--data DIR` to put the store somewhere else.
+
+The store is `data/` (gitignored): `data/store/<name>/<n>.<ext>` plus `revisions.json`.
+Push a file from the form on the home page, drop one on it, or seed revisions from files
+you already have. Each file becomes the next revision, in the order given:
+
+```sh
+python3 tools/seed.py demo-assembly examples/demo-assembly-r1.FCStd examples/demo-assembly-r2.FCStd
+python3 tools/seed.py my-bracket ~/cad/bracket-v1.step ~/cad/bracket-v2.step
+```
+
+## Example models
+
+`examples/` holds one small made-up assembly in two revisions, as `.FCStd` and as STEP.
+The seeded names are `demo-assembly` (the `.FCStd` files) and `demo-assembly-step`.
+
+```
+Assembly            App::Part at (10, 5, 0)
+  Base plate        80x50x6 plate with two Ø6 holes, Ø10 counterbores
+  Pin               Ø4 shank + Ø7 head
+  Post              Ø8 x 30 cylinder
+  Stop block        12x12x10 box            (r2: moved 28 mm along Y)
+  Bracket           App::Part at (40, 25, 36), turned 30° about Z
+    Arm             40x10x5 box
+    Tip             App::Part at (30, 0, 5)
+      Cone
+      Knob          sphere                  (r2 only)
+```
+
+The nested containers have non-zero placements, so a reader that drops a container's
+placement draws Arm, Cone and Knob in the wrong place. Comparing r1 → r2 gives 1 moved,
+1 added and 5 the same. They are regenerated with FreeCAD from `tools/make-examples.py`:
+run `FreeCAD tools/make-examples.py` from the repo root for coloured parts, or
+`freecadcmd tools/make-examples.py` headless (no colours).
+
+## Using it
+
+- **Models** (the home page): one row per name with its latest revision. Click a row to
+  open it. You can push a file from the form at the bottom, or drop one on it.
+- **Viewer**: the left side holds the tree.
+  - Click a row to select it, or click the part in the 3D view.
+  - Hover a row to get two buttons: the **eye** hides or shows it, and **◎** isolates
+    it. Double-clicking a row also isolates it. While a part is isolated, a banner at
+    the top offers **Show all**.
+  - **Show all** (the default) shows every part. **As saved** uses the visibility
+    stored in the file, so parts that FreeCAD saved hidden stay hidden.
+  - **Filter parts** searches by name.
+  - The two toolbars at the bottom:
+    - lower: **Fit**, the views (**front back left right top bottom iso**), **Pivot**,
+      **Measure** and **edges**;
+    - upper: **section** (off/X/Y/Z, a slider, and ⇄ to flip; the cut faces turn amber),
+      **explode** (a slider; the explosion is hierarchical, by tree level) and
+      **orient** (see below).
+  - The card for the selected item offers Isolate, Hide, Zoom, **Send to slicer** and
+    **Download STL**.
+- **Revisions**: the `r1 r2 …` chips are at the top right. **Compare** opens
+  `rN-1 → rN` side by side. In compare mode you pick A and B from the selects and switch
+  between **Side by side** and **Overlay**.
+  - In overlay, A is drawn as a grey ghost and its removed parts are drawn red.
+  - The legend counts each status. **ghost unchanged** fades the parts that did not change.
+  - The tree shows B's parts with a status dot, then a list headed "Removed since rA".
+  - Hide, isolate and select act on both sides at once.
+
+![Compare r1 → r2 as an overlay: the Stop block moved, the Knob was added](docs/screens/07-compare-overlay.png)
+
+URLs can be bookmarked: `#/m/<name>/2`, `#/m/<name>/1..2?side`, `#/m/<name>/1..2?overlay`.
+
+### Mouse and keys
+
+| Input | Does |
+|---|---|
+| left drag | orbit (turntable about Z, stops at straight up/down) |
+| right drag, middle drag, shift + left drag | pan |
+| wheel | zoom toward the point under the cursor (it stops short of the surface) |
+| Alt + click | set the orbit pivot there |
+| `0` `1` `2` `3` `4` `5` `6` | iso, front, top, right, back, bottom, left (FreeCAD's numbers) |
+| `F` | fit |
+| `M` | Measure on/off |
+| `P` | pick a pivot |
+| `Esc` | clear measurements, then leave the tool |
+
+The camera controls are this project's own (`web/lib/controls.js`), not three.js
+`OrbitControls`: middle, right and shift+left all pan, as in FreeCAD or Fusion, and
+orbiting about a picked pivot does not make the view jump.
+
+### Navigator
+
+The cube in the bottom-left corner follows the camera. Click a face for that view, an
+edge band or a corner for the view between (26 directions), or drag it to orbit. It
+follows the design of OrcaSlicer 2.5.3's "3D Navigator" (`GLCanvas3D::_render_3d_navigator()`,
+which uses ImGuizmo's `ViewManipulate`): a plain labelled grey cube, each face cut 3×3,
+with red, green and blue X/Y/Z lines from one corner. It is drawn on a 2D canvas
+(`web/lib/navcube.js`). No code was copied from OrcaSlicer or ImGuizmo.
+
+### Pivot
+
+**Pivot** (or `P`), then click the model, or Alt+click at any time: the orbit pivot moves
+to that point, a small blue ring marks it, and the camera does not move. Orbiting then
+turns about that point, and it stays still on screen. **Reset pivot** goes back to
+orbiting about the centre of the visible model, again without moving the camera. **Fit**
+also resets it.
+
+### Orientation
+
+**orient X+ X− Y+ Y− Z+ Z−** turn the whole model 90° about that world axis. **Lay flat**,
+then a click on a flat face, turns the model so that face points down (−Z), like Orca's
+"lay on face". **Reset** returns to the file's orientation. The orientation is per
+document (per name, every revision). It is saved on the server in
+`data/store/<name>/meta.json` and never written into the source file. It applies to
+everything: both sides of a compare, section planes, explode, measurement, fit, the views,
+thumbnails, and **Send to slicer**, so the face you laid flat is the one on the bed.
+
+### Measure
+
+**Measure** (or `M`) opens a panel with two modes:
+- **Edge / Ø**: click an edge for its length. A circular edge (or arc) gives **Ø and R**,
+  plus its circumference. Clicking a face instead gives the **Ø and R** of a cylindrical
+  face (with its length along the axis), or the area of a flat face.
+- **Distance**: click two points. A click within 10 px of a B-rep vertex, or of the
+  centre of a circular edge on the clicked face, snaps to it, so hole-to-hole distances
+  work. It also gives ΔX/ΔY/ΔZ.
+
+Results are in mm with 2 decimals. They show as numbered labels in the view and as a list
+in the panel. `×` removes one result, and `Esc` clears them all.
+
+![Measure: a hole's Ø6 and its counterbore's Ø10 in the example base plate](docs/screens/14-measure-hole-diameter.png)
+
+How it works: occt-import-js returns **no B-rep edges**, only `brep_faces` (the triangle
+range of each B-rep face). `web/lib/measure.js` welds the per-face vertices, finds the
+triangle sides that separate two B-rep faces, and chains them into polylines: these are
+the B-rep edges, and their ends are the vertices. OCCT samples curves exactly, so a circle
+fitted to an edge's points (a plane fit, then an algebraic circle fit) gives the true
+diameter. A cylinder is found by the direction every vertex normal is perpendicular to.
+Checked against FreeCAD `PartDesign::Hole` features and Fasteners screws, the measured
+diameters matched the values in the file.
+
+### Themes
+
+The menu at the top right offers **Auto** (follows the system's light/dark setting),
+**Light** and **Dark**. ☾/☀ flips between light and dark. The choice is kept in
+`localStorage`. Every UI colour is a CSS variable (`web/style.css` `:root`,
+`web/lib/theme.js`).
+
+![Dark theme, with a part selected](docs/screens/09-dark-mode.png)
+
+**Import VS Code theme…** reads a VS Code colour theme file (`.json`, JSONC allowed).
+Its `colors` map onto the variables:
+
+| VS Code key | Used for |
+|---|---|
+| `sideBar.background` (else `editor.background`) | panels, top bar |
+| `editor.background` | cards, toolbars; the 3D background is a lighter, greyer shade of it in a dark theme |
+| `editor.foreground` (`descriptionForeground`) | text (secondary text) |
+| `sideBarSectionHeader.background` | section headers |
+| `list.hoverBackground` / `list.activeSelectionBackground` (`…Foreground`) | tree hover / selection |
+| `focusBorder` | focus rings |
+| `button.background` / `button.foreground` (`button.hoverBackground`) | the accent: primary buttons, sliders |
+| `input.background` | inputs and selects |
+| `panel.border` | rules |
+
+Translucent colours (`#rrggbbaa`) are flattened over the panel colour. Any missing key
+falls back to the built-in Light or Dark, chosen by the theme's `type`. The file import
+fetches nothing. Try `test/fixtures/harbour-night.color-theme.jsonc`.
+
+**Import theme from URL…** takes a link to a theme and fetches it for you. Accepted:
+
+- a [vscodethemes.com](https://vscodethemes.com) link: `https://vscodethemes.com/e/<publisher>.<extension>/<theme-slug>`
+- a Marketplace link: `https://marketplace.visualstudio.com/items?itemName=<publisher>.<extension>`
+- an Open VSX link: `https://open-vsx.org/extension/<publisher>/<extension>`
+- or just `<publisher>.<extension>`
+
+The **server** downloads the extension (`themeimport.py`), because a browser can't (CORS).
+It tries Open VSX first, then the Marketplace's `vspackage` endpoint. Safeguards:
+
+- **Fetch:** https only, to `open-vsx.org`, `openvsx.eclipsecontent.org`,
+  `marketplace.visualstudio.com` and `*.gallery.vsassets.io`. Every redirect is checked
+  against the same list. Up to 5 redirects, a 20 s timeout, and 30 MB at most, counted
+  while reading and again after gunzip.
+- **Unpack:** the `.vsix` is read as a zip in memory, never extracted to disk. Only
+  `extension/package.json`, the files `contributes.themes` lists and their `include` chain
+  are read (8 files deep at most, no loops). Paths that leave `extension/` are refused.
+  Each member is capped at 4 MB, whatever its zip header claims.
+- **Parse:** the JSON is parsed and nothing else. No code from the extension runs.
+
+If the extension has several themes, the dialog lists them and you pick one. The chosen
+theme is stored as plain JSON in `data/themes/<id>.json`, appears in the menu under
+**Imported from URL**, and works offline.
+
+### Thumbnails
+
+Opening a revision renders a 256 px iso PNG of it after it loads, in the current
+orientation, and posts it to the server (`data/store/<name>/<rev>.thumb.png`). Until then
+the model list uses the `thumbnails/Thumbnail.png` that FreeCAD saves inside most `.FCStd`
+files. A STEP file has no thumbnail until it is opened once.
+
+## Pushing a revision from a script
+
+```sh
+# raw body (simplest)
+curl --data-binary @bracket.step \
+  "http://localhost:8642/api/models/bracket?filename=bracket.step&message=thicker+wall"
+
+# multipart
+curl -F file=@bracket.step -F message="thicker wall" http://localhost:8642/api/models/bracket
+
+# or the bundled client
+tools/push.py bracket bracket.step -m "thicker wall" --url http://localhost:8642
+```
+
+The response is the stored revision: `{"rev": 2, "filename": ..., "message": ..., "created": ..., "sha256": ...}`
+with status 201. A push identical to the latest revision stores nothing, and returns that
+revision with `"unchanged": true`. Accepted types are `.FCStd`, `.step/.stp`, `.iges/.igs`,
+`.brep/.brp` and `.stl`. Names may contain letters, digits, spaces and `._()+-`.
+
+API: `GET /api/models`, `GET /api/models/<name>` (revisions, each with
+`"thumbnail": "rendered"|"embedded"|null`, plus `meta`), `GET /api/models/<name>/<rev|latest>`,
+`POST|PUT /api/models/<name>`, `GET|POST /api/models/<name>/<rev>/thumbnail` (PNG only,
+512 KiB at most), `GET|PUT /api/models/<name>/meta` (`{"orientation": [x, y, z, w]}`, a unit
+quaternion; `null` clears it), `POST /api/exports?filename=<f>.stl` and `GET /export/<token>/<file>`.
+Themes: `POST /api/themes/import` with `{"url": …}`. It answers `{"choose": [...], "preselect", "matched"}`
+when the extension has several themes. Send it again with `"theme": <index>` and the theme is
+stored (201). Also `GET /api/themes`, and `GET|DELETE /api/themes/<id>`.
+
+## Send to slicer (OrcaSlicer)
+
+Select a part (or a group) and click **Send to slicer**. The page re-tessellates the part
+finely in the browser, POSTs a binary STL to `/api/exports`, then opens
+`orcaslicer://open?file=<url-encoded export URL>`. OrcaSlicer, if it is registered as the
+`orcaslicer://` handler, downloads the STL and adds it to the plate. The browser usually
+asks the first time whether to open the link with OrcaSlicer. A toast stays up for 15 s
+with a **Download it** link to the same URL.
+
+If nothing happens, use **Download STL** and **File → Import** in OrcaSlicer. Upstream
+OrcaSlicer 2.5.3 (`src/slic3r/GUI/Downloader.cpp`) accepts
+`^(orcaslicer|prusaslicer|bambustudio|cura)://open/?\?file=`. **Unverified:** whether
+OrcaSlicer accepts a plain `http://` or `localhost` URL there, and whether a sandboxed
+(flatpak) OrcaSlicer can reach `localhost`.
+
+Details:
+- **Quality:** an export does not reuse the display mesh. It re-tessellates the part's
+  B-rep at `linearDeflection` 0.01 mm (absolute) and `angularDeflection` 0.1 rad (about
+  5.7°), with `EXPORT_TESSELLATION` in `web/lib/slicer.js`: a maximum chord error of
+  10 µm, far below a 0.4 mm nozzle and a 0.1 mm layer. Expect 3–8× the display triangles.
+- **Frame:** a single `.FCStd` part is exported in its own frame. A mesh feature uses its
+  unplaced points. A STEP part keeps its assembly orientation, because occt-import-js
+  bakes locations into the triangles. A selected group is exported with its parts'
+  relative positions. In every case the result is centred on X/Y with its bottom at Z=0.
+- **Why not STEP:** nothing in the browser can write one part's STEP. The server would
+  need OCCT or FreeCAD.
+- Exports are kept for an hour under `data/exports/<random token>/`, then removed.
+
+## How it reads the files
+
+It is built on **three.js + occt-import-js directly**. An early spike tried the stock
+Online3DViewer 0.18.0 engine (`spike/`), but on `.FCStd` files it ignores `App::Part`
+placements, skips objects saved hidden and `Mesh::Feature` objects, shows STEP-escaped
+names raw (`\X2\…\X0\`), and flattens the tree. It also has no section planes, explode or
+two-model compare.
+
+The `.FCStd` reader is `web/lib/fcstd.js` and `web/lib/xml.js`, about 250 lines. It reads
+`Document.xml` and:
+- nests App::Parts and their placements (the containers' placements composed with each
+  shape's `.brp`)
+- draws `Mesh::Feature` `.bms` kernels with their placement
+- treats FeaturePython objects (such as Fasteners screws) as ordinary shapes
+- skips features consumed by a PartDesign Body or a boolean
+- reads colours from `ShapeAppearance`
+- decodes STEP string escapes in labels (`\X2\ \X4\ \X\ \S\`), which FreeCAD keeps from
+  STEP imports
+
+Shapes are tessellated in a pool of up to 6 reusable occt-import-js Web Workers.
+
+## How compare decides
+
+Parts are matched by their label path in the tree, with `#2`, `#3`… for repeated labels.
+Each part is reduced to a world-space signature: its bounding box, surface area and volume.
+- **same:** shape and place agree within tolerance (1% area/volume, 0.02 mm box). The
+  tolerance absorbs re-tessellation noise.
+- **moved:** the same shape in a different place.
+- **changed:** a different shape.
+- **added / removed:** the label path exists on one side only.
+
+This is a heuristic. A renamed part shows as removed plus added, and a change that keeps
+area, volume and box (a hole moved inside a part) shows as "same". It is in
+`web/lib/compare.js`.
+
+## Tests
+
+```sh
+npm ci --ignore-scripts
+npm test        # node --test test/  +  python3 -m unittest
+```
+
+- `test/names.test.mjs`: STEP `\X2\ \X4\ \X\ \S\` decoding.
+- `test/fcstd.test.mjs`: the XML reader; the tree (nesting, decoded labels, Body features
+  dropped, container matrices, mesh placement, saved visibility, colours); the placement
+  maths; the `.bms` parser.
+- `test/compare.test.mjs`: signatures and same/moved/changed/added/removed, and tolerance
+  to tessellation noise.
+- `test/slicer.test.mjs`: the `orcaslicer://` URL against Orca's regex, export file names,
+  and the binary STL writer.
+- `test/theme.test.mjs`: JSONC stripping, colour parsing, the built-in themes, the VS Code
+  key mapping, fallbacks by `type`, and the fixture theme file end to end.
+- `test/orient.test.mjs`: ±90° turns about world axes, snapping, lay a face down.
+- `test/measure.test.mjs`: circle fits, B-rep edges/vertices from `brep_faces` on a box and
+  a cylinder, cylinder and plane faces, vertex snapping.
+- `test/navcube.test.mjs`: the views, the keys, visible faces and hit-testing.
+- `test/controls.test.mjs`: orbit about an off-axis pivot, no roll, no tipping over the
+  pole, pan by pixels, and zooming never passes through the surface.
+- `test/test_server.py`: list, push, get, dedupe, bad names and types, static files and
+  path traversal, exports, thumbnails and meta.
+- `test/test_themeimport.py`: theme import from URL, with the network mocked (redirects,
+  size caps, forged zip headers, include loops, `../` escapes).
+
+The browser scripts in `tools/` drive the real UI in headless Chromium through
+`playwright-core`, against the example models. They need the server running with the
+examples seeded, and a Chromium: by default Playwright's cached Chromium 1217 under
+`~/.cache/ms-playwright/`, or set `CHROME` to a Chromium or Chrome binary:
+
+```sh
+python3 server.py --port 8650 --data /tmp/fcv &   # a scratch store
+python3 tools/seed.py --data /tmp/fcv demo-assembly examples/demo-assembly-r1.FCStd examples/demo-assembly-r2.FCStd
+python3 tools/seed.py --data /tmp/fcv demo-assembly-step examples/demo-assembly-r1.step examples/demo-assembly-r2.step
+node tools/check-ui.mjs http://127.0.0.1:8650                     # pan, views, navigator, pivot, measure, lay flat
+node tools/check-export.mjs http://127.0.0.1:8650 demo-assembly 2 Pin   # Send to slicer -> a valid STL
+node tools/shoot.mjs http://127.0.0.1:8650 docs/screens            # the screenshots in docs/screens/
+```
+
+`check-ui.mjs` writes an orientation and resets it, so use a scratch store as above.
+
+## Limits
+
+- No auth and no TLS. It is meant for a trusted LAN only. Anyone who can reach the server
+  can push files and make it fetch themes from the registries listed above.
+- Theme import always takes the extension's latest version and reads only `colors`.
+- `App::Link` is handled (the linked subtree under the link's placement) but untested.
+  Link arrays (`ElementCount`) are not expanded.
+- No section caps as solid polygons: cut faces are back faces painted amber.
+- Measure needs B-rep faces: on meshes (`Mesh::Feature`, STL) only point-to-point distance
+  works. There are no angle measurements.
+- The camera is perspective only.
+- STEP parts can't be exported in their own frame (occt-import-js bakes the assembly
+  placement in).
+- Very large files (100 MB+) are untested. Load time is dominated by OCCT.
+- Revisions can't be deleted or renamed from the UI. Remove `data/store/<name>/` by hand.
+
+## Licence
+
+fc-viewer is released under the [MIT License](LICENSE). That includes the example models
+in `examples/` and the screenshots in `docs/screens/`, which were made for this repo.
+
+Its dependencies are installed from npm with `npm ci --ignore-scripts` and are **not**
+committed to this repository. The server serves them from `node_modules/` as-is.
+
+| Package | Licence | Use |
+|---|---|---|
+| three 0.176.0 | MIT | rendering |
+| occt-import-js 0.0.23 | LGPL-2.1 | STEP/IGES/BREP → triangles, in a Web Worker |
+| fflate 0.8.2 | MIT | unzipping `.FCStd` |
+| @fontsource/ibm-plex-mono 5.3.0 | OFL-1.1 | font, served locally |
+| @fontsource/ibm-plex-sans-condensed 5.3.0 | OFL-1.1 | font, served locally |
+| online-3d-viewer 0.18.0 | MIT | dev only, for the spike |
+| @simonwep/pickr 1.9.0, core-js 3.32.2, nanopop 2.3.0 | MIT | dev only, pulled in by online-3d-viewer |
+| playwright-core 1.59.0 | Apache-2.0 | dev only, for the headless browser scripts |
+
+**occt-import-js (LGPL-2.1)** wraps Open CASCADE Technology (also LGPL-2.1). This repo
+contains none of its code: it is used unmodified as a separate library, its own `.js` and
+`.wasm` files loaded by a Web Worker. If you redistribute fc-viewer together with
+`node_modules` (for example in a container image), the LGPL asks you to keep the library
+replaceable (it is: separate files at `/vendor/occt/`), to include its licence texts
+(`node_modules/occt-import-js/dist/license.occt-import-js.txt` and `license.occt.txt`),
+and to say where its source is (<https://github.com/kovacsv/occt-import-js>).

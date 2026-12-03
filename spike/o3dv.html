@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#fff}#v{width:100%;height:100%}</style>
+<script src="/o3dv/o3dv.min.js"></script></head>
+<body><div id="v"></div>
+<script>
+// Spike: load one file with the stock O3DV EmbeddedViewer and report the
+// tree, names, mesh count and world-space bounding boxes per top node.
+const file = new URLSearchParams(location.search).get('file');
+window.spike = { done: false };
+const t0 = performance.now();
+const ev = new OV.EmbeddedViewer(document.getElementById('v'), {
+  backgroundColor: new OV.RGBAColor(255, 255, 255, 255),
+  defaultColor: new OV.RGBColor(180, 180, 190),
+  edgeSettings: new OV.EdgeSettings(false, new OV.RGBColor(0,0,0), 1),
+  onModelLoaded: () => {
+    const model = ev.GetModel();
+    function walk(node, depth) {
+      const out = { name: node.GetName(), meshes: node.MeshIndexCount(), children: [] };
+      for (const c of node.GetChildNodes()) out.children.push(walk(c, depth + 1));
+      return out;
+    }
+    const meshNames = [];
+    for (let i = 0; i < model.MeshCount(); i++) meshNames.push(model.GetMesh(i).GetName());
+    window.spike = { done: true, ms: Math.round(performance.now() - t0),
+      meshCount: model.MeshCount(), tree: walk(model.GetRootNode(), 0), meshNames };
+  },
+  onModelLoadFailed: () => { window.spike = { done: true, failed: true, ms: Math.round(performance.now() - t0) }; },
+});
+ev.LoadModelFromUrlList(['/files/' + file]);
+</script></body></html>
