@@ -1,0 +1,10 @@
+# Keep local state and anything the image doesn't serve out of the build context.
+.git
+.github
+node_modules
+data
+docs
+spike
+test
+*.pyc
+__pycache__

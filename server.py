@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """fc-viewer: a tiny revision store + static server for the in-browser FreeCAD/STEP viewer.
 
-  python3 server.py [--host 0.0.0.0] [--port 8642] [--data ./data]
+  python3 server.py [--host 0.0.0.0] [--port 8642] [--data ./data] [--public-url https://cad.example]
+
+Settings also come from the environment: FC_VIEWER_HOST, FC_VIEWER_PORT, FC_VIEWER_DATA and
+FC_VIEWER_PUBLIC_URL. Set the public URL when a reverse proxy (TLS, another host name) sits in
+front: the Send-to-slicer link is built from it instead of the request's Host header.
 
 Revisions are plain files: <data>/store/<name>/<n>.<ext> plus <data>/store/<name>/revisions.json.
 No database. Python stdlib only.
@@ -25,6 +29,7 @@ API
   GET  /api/themes, GET|DELETE /api/themes/<id>   the cached themes (plain JSON, usable offline)
   POST /api/exports?filename=<part>.stl  park a mesh for the slicer for an hour; returns {"url": ...}
   GET  /export/<token>/<filename>        serve it (what OrcaSlicer downloads)
+  GET  /healthz                          {"ok": true}: the process answers and the store is readable
 """
 import argparse
 import email.parser
@@ -250,6 +255,17 @@ class Store:
                 shutil.rmtree(p, ignore_errors=True)
 
 
+def public_url_from(env):
+    """FC_VIEWER_PUBLIC_URL without its trailing slash, None when unset; exits on a malformed one"""
+    url = (env.get("FC_VIEWER_PUBLIC_URL") or "").strip()
+    if not url:
+        return None
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.netloc or u.query or u.fragment or u.path.strip("/"):
+        raise SystemExit(f"FC_VIEWER_PUBLIC_URL must be http(s)://host[:port], got {url!r}")
+    return url.rstrip("/")
+
+
 def valid_orientation(q):
     return (isinstance(q, list) and len(q) == 4
             and all(isinstance(c, (int, float)) and not isinstance(c, bool) and c == c and abs(c) != float("inf") for c in q)
@@ -461,6 +477,9 @@ class Handler(BaseHTTPRequestHandler):
             if parts[:2] == ["api", "themes"] and len(parts) == 3:
                 t = self.server.themes.get(parts[2])
                 return self.send_json(t) if t else self.error(404, "no such theme")
+            if parts == ["healthz"]:
+                os.listdir(self.store.root)
+                return self.send_json({"ok": True})
             if parts[0] == "export" and len(parts) == 3:
                 p = self.store.export_path(parts[1], parts[2])
                 return self.send_file(p, parts[2]) if p else self.error(404, "export expired or unknown")
@@ -528,15 +547,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(out, status)
             if parts == ["api", "exports"]:
                 url = self.store.add_export(query.get("filename", "part.stl"), self.read_body())
-                host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
-                return self.send_json({"url": f"http://{host}{url}", "path": url}, 201)
+                base = (getattr(self.server, "public_url", None) or "").rstrip("/")
+                if not base:
+                    host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
+                    base = f"http://{host}"
+                return self.send_json({"url": f"{base}{url}", "path": url}, 201)
             return self.error(404, "not found")
         except BadRequest as e:
             return self.error(400, str(e))
 
 
-def make_server(addr, data_dir):
+def make_server(addr, data_dir, public_url=None):
     httpd = ThreadingHTTPServer(addr, Handler)
+    httpd.public_url = public_url
     httpd.store = Store(data_dir)
     httpd.themes = Themes(data_dir)
     httpd.quiet = True
@@ -548,13 +571,17 @@ def main():
     ap.add_argument("--host", default=os.environ.get("FC_VIEWER_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("FC_VIEWER_PORT", "8642")))
     ap.add_argument("--data", default=os.environ.get("FC_VIEWER_DATA", os.path.join(ROOT, "data")))
+    ap.add_argument("--public-url", default=None,
+                    help="the URL browsers and the slicer use, e.g. https://cad.example (env FC_VIEWER_PUBLIC_URL)")
     a = ap.parse_args()
+    public_url = public_url_from({"FC_VIEWER_PUBLIC_URL": a.public_url} if a.public_url else os.environ)
     for d in VENDOR.values():
         if not os.path.isdir(d):
             raise SystemExit(f"missing {d}: run `npm ci --ignore-scripts` first")
-    httpd = make_server((a.host, a.port), a.data)
+    httpd = make_server((a.host, a.port), a.data, public_url)
     httpd.quiet = False
-    print(f"fc-viewer: serving http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port}/  (data: {a.data})", flush=True)
+    print(f"fc-viewer: serving http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port}/  (data: {a.data}"
+          f"{', public URL: ' + public_url if public_url else ''})", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

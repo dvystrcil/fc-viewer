@@ -144,6 +144,30 @@ class Api(unittest.TestCase):
         self.httpd.store.expire_exports(now=time.time() + 2 * 3600)
         self.assertEqual(self.req("GET", r["url"][len(self.base):])[0], 404)
 
+    def test_export_url_uses_the_public_url_behind_a_reverse_proxy(self):
+        # Behind a TLS-terminating proxy the request reaches the server as plain
+        # http with the proxy's Host, so the slicer link must come from config.
+        self.httpd.public_url = "https://cad.example.test/"
+        st, r = self.json("POST", "/api/exports?filename=a.stl", b"solid a\nendsolid a\n",
+                          headers={"Host": "internal:8642"})
+        self.assertEqual(st, 201)
+        self.assertTrue(r["url"].startswith("https://cad.example.test/export/"), r["url"])
+        self.assertEqual(r["url"], "https://cad.example.test" + r["path"])
+        self.assertEqual(self.req("GET", r["path"])[0], 200)
+
+    def test_public_url_comes_from_the_environment(self):
+        self.assertIsNone(server.public_url_from({}))
+        self.assertIsNone(server.public_url_from({"FC_VIEWER_PUBLIC_URL": ""}))
+        self.assertEqual(server.public_url_from({"FC_VIEWER_PUBLIC_URL": "https://cad.example.test/"}),
+                         "https://cad.example.test")
+        for bad in ("cad.example.test", "ftp://cad.example.test", "https://cad.example.test/sub?x=1"):
+            with self.assertRaises(SystemExit, msg=bad):
+                server.public_url_from({"FC_VIEWER_PUBLIC_URL": bad})
+
+    def test_healthz(self):
+        st, r = self.json("GET", "/healthz")
+        self.assertEqual((st, r), (200, {"ok": True}))
+
 
     # --- thumbnails ----------------------------------------------------------
 
