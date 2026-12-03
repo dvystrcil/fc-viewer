@@ -48,6 +48,31 @@ python3 tools/seed.py demo-assembly examples/demo-assembly-r1.FCStd examples/dem
 python3 tools/seed.py my-bracket ~/cad/bracket-v1.step ~/cad/bracket-v2.step
 ```
 
+### In a container
+
+```sh
+docker build -t fc-viewer .
+docker run -p 8642:8642 -v fc-viewer-data:/data fc-viewer
+```
+
+The image runs as uid 10001, keeps everything it writes in `/data` (mount a volume there),
+works with a read-only root filesystem, and answers `GET /healthz`. An empty `/data` is
+seeded with the example models on first start (`FC_VIEWER_SEED_EXAMPLES=0` skips that).
+Settings are environment variables:
+
+| Variable | Default in the image | |
+|---|---|---|
+| `FC_VIEWER_HOST` | `0.0.0.0` | address to bind (`server.py` alone defaults to `127.0.0.1`) |
+| `FC_VIEWER_PORT` | `8642` | port |
+| `FC_VIEWER_DATA` | `/data` | the store, thumbnails, imported themes and slicer exports |
+| `FC_VIEWER_PUBLIC_URL` | unset | the URL browsers use, e.g. `https://cad.example` |
+
+Set `FC_VIEWER_PUBLIC_URL` when a reverse proxy sits in front (TLS, another host name or
+port). **Send to slicer** builds its download link from it; unset, the link is
+`http://<the request's Host header>/export/…`, which is wrong behind a TLS proxy. It is
+`--public-url` on the command line. Theme import fetches from the extension registries
+directly, so the server needs outbound HTTPS to them; it does not use a proxy.
+
 ## Example models
 
 `examples/` holds one small made-up assembly in two revisions, as `.FCStd` and as STEP.
@@ -347,7 +372,10 @@ npm test        # node --test test/  +  python3 -m unittest
 - `test/controls.test.mjs`: orbit about an off-axis pivot, no roll, no tipping over the
   pole, pan by pixels, and zooming never passes through the surface.
 - `test/test_server.py`: list, push, get, dedupe, bad names and types, static files and
-  path traversal, exports, thumbnails and meta.
+  path traversal, exports (and their link behind a proxy via `FC_VIEWER_PUBLIC_URL`),
+  thumbnails, meta and `/healthz`.
+- `test/test_dockerfile.py`: the image's contract, read from the `Dockerfile`: bases pinned
+  by digest, `npm ci --ignore-scripts`, a numeric non-root user, `/data`, the health check.
 - `test/test_themeimport.py`: theme import from URL, with the network mocked (redirects,
   size caps, forged zip headers, include loops, `../` escapes).
 
@@ -366,6 +394,8 @@ node tools/shoot.mjs http://127.0.0.1:8650 docs/screens            # the screens
 ```
 
 `check-ui.mjs` writes an orientation and resets it, so use a scratch store as above.
+
+CI (`.github/workflows/test.yaml`) runs `npm test` on every pull request and push to `main`.
 
 ## Limits
 
