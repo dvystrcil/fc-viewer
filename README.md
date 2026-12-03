@@ -352,7 +352,7 @@ area, volume and box (a hole moved inside a part) shows as "same". It is in
 
 ```sh
 npm ci --ignore-scripts
-npm test        # node --test test/  +  python3 -m unittest
+npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
 ```
 
 - `test/names.test.mjs`: STEP `\X2\ \X4\ \X\ \S\` decoding.
