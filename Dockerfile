@@ -22,7 +22,7 @@
 # (PYTHONDONTWRITEBYTECODE keeps Python from writing .pyc files).
 
 # node:24-alpine
-FROM node:24-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c AS vendor
+FROM node:26-alpine@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS vendor
 WORKDIR /src
 COPY package.json package-lock.json ./
 # Only the runtime libraries; no package needs an install script.
