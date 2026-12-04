@@ -517,6 +517,10 @@ committed to this repository. The server serves them from `node_modules/` as-is.
 | @simonwep/pickr 1.9.0, core-js 3.32.2, nanopop 2.3.0 | MIT | dev only, pulled in by online-3d-viewer |
 | playwright-core 1.65.2 | Apache-2.0 | dev only, for the headless browser scripts |
 
+The octocat in the top bar (the link to this repo) is the one from
+[github-corners](https://github.com/tholman/github-corners) by Tim Holman, MIT, turned
+upright, with its wave on hover. It's inlined in `web/index.html`, not installed from npm.
+
 **occt-import-js (LGPL-2.1)** wraps Open CASCADE Technology (also LGPL-2.1). This repo
 contains none of its code: it is used unmodified as a separate library, its own `.js` and
 `.wasm` files loaded by a Web Worker. If you redistribute fc-viewer together with

@@ -43,6 +43,13 @@ const selectPart = (label) => page.evaluate((l) => {
 // ---- LAN: share r2 ----
 await open(lan, '#/m/demo-assembly/2');
 const share = page.locator('#bar-right button', { hasText: /^Share$/ });
+const ghLink = async (where) => {
+  const gh = page.locator('header.bar a.gh');
+  check(await gh.count() === 1 && await gh.isVisible(), `${where}: the octocat links to the repo`);
+  check(await gh.getAttribute('href') === 'https://github.com/dvystrcil/fc-viewer' && await gh.getAttribute('target') === '_blank',
+    `${where}: it opens github.com/dvystrcil/fc-viewer in a new tab`);
+};
+await ghLink('LAN');
 check(await share.count() === 1, 'LAN: a Share button for the revision shown');
 await share.click();
 await page.waitForTimeout(500);
@@ -58,6 +65,7 @@ await page.goto(pub + '/#/');
 await page.waitForTimeout(1000);
 const home = await text();
 check(await page.locator('form.push').count() === 0, 'public: no push form');
+await ghLink('public');
 check(home.includes('demo-assembly') && !home.includes('demo-assembly-step'), 'public: lists only the shared name');
 check(!home.includes('public 1'), 'public: no sharing badge');
 check(!(await page.locator('.theme-sel option').allTextContents()).some((t) => /from URL|Delete cached/.test(t)), 'public: no theme import from URL');
