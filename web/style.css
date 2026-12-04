@@ -185,6 +185,19 @@ main { position: fixed; inset: var(--bar) 0 0 0; }
 /* ---- theme control ------------------------------------------------------ */
 .theme-ctl { display: flex; align-items: center; gap: 4px; margin-left: 6px; }
 .theme-ctl select { border: 1px solid var(--rule); background: var(--input); padding: 2px 4px; font: 12px var(--mono); max-width: 140px; }
+/* the repo link: github-corners' octocat (MIT, Tim Holman), in the bar's ink; its arm waves on hover */
+.gh { display: flex; color: var(--ink-2); flex: none; }
+.gh:hover, .gh:focus-visible { color: var(--ink); }
+.gh:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.gh svg { fill: currentColor; display: block; }
+.gh .octo-arm { transform-origin: 130px 106px; }
+.gh:hover .octo-arm, .gh:focus-visible .octo-arm { animation: octocat-wave 560ms ease-in-out; }
+@keyframes octocat-wave {
+  0%, 100% { transform: rotate(0deg); }
+  20%, 60% { transform: rotate(-25deg); }
+  40%, 80% { transform: rotate(10deg); }
+}
+@media (prefers-reduced-motion: reduce) { .gh .octo-arm { animation: none !important; } }
 .theme-toggle { padding: 2px 8px; font-size: 15px; }
 .theme-url-dlg { border: 1px solid var(--rule); background: var(--card); color: var(--ink); padding: 16px 18px; box-shadow: 0 8px 30px var(--shadow); width: min(560px, 92vw); }
 .theme-url-dlg::backdrop { background: rgba(0, 0, 0, .35); }
