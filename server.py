@@ -45,6 +45,7 @@ import argparse
 import email.parser
 import email.policy
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -70,7 +71,41 @@ VENDOR = {  # url prefix -> directory (served read-only, no listing)
     "/vendor/fonts/plex-sans/": os.path.join(ROOT, "node_modules", "@fontsource", "ibm-plex-sans-condensed", "files"),
     "/vendor/fonts/plex-mono/": os.path.join(ROOT, "node_modules", "@fontsource", "ibm-plex-mono", "files"),
 }
-MODEL_EXTS = {"step", "stp", "fcstd", "brep", "brp", "iges", "igs", "stl"}
+MODEL_EXTS = {"step", "stp", "fcstd", "brep", "brp", "iges", "igs", "stl", "zip"}
+BUNDLE_MANIFEST = "bundle.json"
+
+
+def check_bundle(data):
+    """a .zip revision (a bundle): model files at its top level, no zip inside, and an optional
+    bundle.json {"files": [{"file": <member>, "label"?: <text>}, ...]} naming only model files in it.
+    Raises BadRequest. The browser reads it the same way (web/lib/bundle.js)."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        names = [i.filename for i in z.infolist() if not i.is_dir()]
+    except (zipfile.BadZipFile, ValueError) as e:
+        raise BadRequest(f"bundle: not a readable zip ({e})")
+    is_model = lambda n: "." in n and n.rsplit(".", 1)[-1].lower() in MODEL_EXTS - {"zip"}
+    for n in names:
+        if "/" in n or "\\" in n or n.startswith("."):
+            raise BadRequest(f"bundle: {n!r}: files must sit at the top level of the zip")
+        if n.lower().endswith(".zip"):
+            raise BadRequest(f"bundle: {n!r}: no zip inside a bundle")
+    if BUNDLE_MANIFEST in names:
+        try:
+            man = json.loads(z.read(BUNDLE_MANIFEST))
+            files = man["files"]
+            assert isinstance(files, list) and files
+        except (ValueError, KeyError, TypeError, AssertionError):
+            raise BadRequest('bundle: bundle.json must be {"files": [{"file": ..., "label"?: ...}, ...]}')
+        for e in files:
+            if not isinstance(e, dict) or not isinstance(e.get("file"), str):
+                raise BadRequest("bundle: each bundle.json entry needs a \"file\"")
+            if e["file"] not in names or not is_model(e["file"]):
+                raise BadRequest(f"bundle: bundle.json names {e['file']!r}, not a model file in the zip")
+            if "label" in e and not isinstance(e["label"], str):
+                raise BadRequest(f"bundle: the label of {e['file']!r} must be text")
+    elif not any(is_model(n) for n in names):
+        raise BadRequest(f"bundle: no model file in the zip (one of {sorted(MODEL_EXTS - {'zip'})})")
 EXPORT_EXTS = {"stl", "3mf", "obj", "step", "stp"}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}$")
 MAX_UPLOAD = 1 << 30  # 1 GiB
@@ -159,6 +194,8 @@ class Store:
             raise BadRequest(f"unsupported file type .{ext}: one of {sorted(MODEL_EXTS)}")
         if not data:
             raise BadRequest("empty file")
+        if ext == "zip":
+            check_bundle(data)
         sha = hashlib.sha256(data).hexdigest()
         with self.lock:
             revs = self.revisions(name) or []

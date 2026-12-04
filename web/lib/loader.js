@@ -6,6 +6,7 @@
 //            source: how to re-tessellate this part finer for export }
 import { unzipSync } from '/vendor/fflate/browser.js';
 import { buildFcstdTree, parseBms, placementMatrix } from './fcstd.js';
+import { bundleEntries } from './bundle.js';
 import { decodeStepName } from './names.js';
 
 // --- occt worker pool ---------------------------------------------------------
@@ -142,8 +143,32 @@ async function loadStl(bytes) {
   return { roots: [p], parts: [p] };
 }
 
+// --- bundle (.zip of model files, web/lib/bundle.js) -------------------------------
+// The files load one after another (a whole printer is several big files), and their trees
+// go into one: a file with a label in bundle.json is wrapped in a group of that name.
+async function loadBundle(bytes, onProgress) {
+  const files = unzipSync(bytes);
+  const entries = bundleEntries(files);
+  const roots = [], parts = [];
+  let before = 0;
+  for (const e of entries) {
+    let last = [0, 0];
+    const m = await loadModel(files[e.file], e.ext, (d, t) => { last = [d, t]; onProgress?.(before + d, before + t); });
+    before += last[1];
+    delete files[e.file];   // let the zip member go once it's read
+    if (e.label) {
+      const g = node(e.label);
+      g.children = m.roots;
+      roots.push(g);
+    } else roots.push(...m.roots);
+    parts.push(...m.parts);
+  }
+  return { roots, parts };
+}
+
 export async function loadModel(bytes, ext, onProgress) {
   ext = ext.toLowerCase();
+  if (ext === 'zip') return loadBundle(bytes, onProgress);
   if (ext === 'fcstd') return loadFcstd(bytes, onProgress);
   if (ext === 'step' || ext === 'stp') return loadOcct('step', bytes, onProgress);
   if (ext === 'iges' || ext === 'igs') return loadOcct('iges', bytes, onProgress);

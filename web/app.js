@@ -260,7 +260,7 @@ async function renderHome() {
 
 function pushForm(models) {
   const name = h('input', { name: 'name', list: 'names', placeholder: 'demo-assembly', required: true });
-  const file = h('input', { type: 'file', name: 'file', accept: '.step,.stp,.fcstd,.FCStd,.iges,.igs,.brep,.brp,.stl', required: true });
+  const file = h('input', { type: 'file', name: 'file', accept: '.step,.stp,.fcstd,.FCStd,.iges,.igs,.brep,.brp,.stl,.zip', required: true });
   const msg = h('input', { name: 'message', placeholder: 'what changed' });
   const form = h('form', { class: 'push' },
     h('h3', {}, 'Push a revision'),

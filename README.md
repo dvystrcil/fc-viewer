@@ -351,7 +351,7 @@ tools/push.py bracket bracket.step -m "thicker wall" --url http://localhost:8642
 The response is the stored revision: `{"rev": 2, "filename": ..., "message": ..., "created": ..., "sha256": ...}`
 with status 201. A push identical to the latest revision stores nothing, and returns that
 revision with `"unchanged": true`. Accepted types are `.FCStd`, `.step/.stp`, `.iges/.igs`,
-`.brep/.brp` and `.stl`. Names may contain letters, digits, spaces and `._()+-`.
+`.brep/.brp`, `.stl`, and `.zip` for a [bundle](#bundles) of them. Names may contain letters, digits, spaces and `._()+-`.
 
 API: `GET /api/models`, `GET /api/models/<name>` (revisions, each with
 `"thumbnail": "rendered"|"embedded"|null`, plus `meta`), `GET /api/models/<name>/<rev|latest>`,
@@ -361,6 +361,29 @@ quaternion; `null` clears it), `POST /api/exports?filename=<f>.stl` and `GET /ex
 Themes: `POST /api/themes/import` with `{"url": …}`. It answers `{"choose": [...], "preselect", "matched"}`
 when the extension has several themes. Send it again with `"theme": <index>` and the theme is
 stored (201). Also `GET /api/themes`, and `GET|DELETE /api/themes/<id>`.
+
+## Bundles
+
+A machine is often several files: the frame in one, the electronics box in another, both
+drawn in the same coordinates. Push them as **one revision**, a `.zip` of the model files,
+and fc-viewer draws them all in one tree:
+
+```sh
+zip -0 -j printer.zip frame.FCStd ebox.FCStd       # -0: the .FCStd files are zips already
+curl --data-binary @printer.zip "http://localhost:8642/api/models/printer?filename=printer.zip&message=r12"
+```
+
+- The files sit at the top level of the zip: no folders, no zip inside. The server checks
+  that when you push, and refuses anything else with a 400.
+- **Without a `bundle.json`**, the files load sorted by name, and each one's own top-level
+  groups go straight into the tree. A part's path is the same as in its own file, so the
+  next revision compares part by part (and file names like `frame-12.FCStd` →
+  `frame-13.FCStd` don't matter).
+- **A `bundle.json`** sets the order, and a `label` wraps that file's tree in one group:
+  `{"files": [{"file": "frame.FCStd"}, {"file": "ebox.FCStd", "label": "E-box"}]}`. Keep a
+  label the same between revisions, or every part under it compares as removed and added.
+- The files load one after another in the browser. Load time adds up: a 48 MB printer took
+  about a minute, so a bundle of 80 MB takes roughly a minute and a half.
 
 ## Send to slicer (OrcaSlicer)
 
@@ -433,6 +456,8 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
 ```
 
 - `test/names.test.mjs`: STEP `\X2\ \X4\ \X\ \S\` decoding.
+- `test/bundle.test.mjs`: a bundle's files, their order and labels, with and without
+  `bundle.json`, and the bundles it refuses.
 - `test/fcstd.test.mjs`: the XML reader; the tree (nesting, decoded labels, Body features
   dropped, container matrices, mesh placement, saved visibility, colours); the placement
   maths; the `.bms` parser.
@@ -455,6 +480,8 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
   bad values refused), only shared names and revisions served, `latest` as the newest shared
   one, unpublishing at once, every write `405` with nothing changed on disk, the LAN's
   imported themes offered read-only, no exports, and a start on a read-only store.
+- `test/test_bundle.py`: pushing a bundle, and the ones the server refuses (not a zip, no
+  model file, a zip or a folder inside, a bad `bundle.json`).
 - `test/test_packaging.py`: the licence table against `package.json`, and `compose.yaml`.
 - `test/test_dockerfile.py`: the image's contract, read from the `Dockerfile`: bases pinned
   by digest, `npm ci --ignore-scripts`, a numeric non-root user, `/data`, the health check.
@@ -472,6 +499,7 @@ python3 tools/seed.py --data /tmp/fcv demo-assembly examples/demo-assembly-r1.FC
 python3 tools/seed.py --data /tmp/fcv demo-assembly-step examples/demo-assembly-r1.step examples/demo-assembly-r2.step
 node tools/check-ui.mjs http://127.0.0.1:8650                     # pan, views, navigator, pivot, measure, lay flat
 node tools/check-export.mjs http://127.0.0.1:8650 demo-assembly 2 Pin   # Send to slicer -> a valid STL
+node tools/check-bundle.mjs http://127.0.0.1:8650                 # a .zip of two files: one tree, compares part by part
 node tools/shoot.mjs http://127.0.0.1:8650 docs/screens            # the screenshots in docs/screens/
 ```
 
