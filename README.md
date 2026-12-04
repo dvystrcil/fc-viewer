@@ -113,7 +113,9 @@ python3 server.py --public --port 8643 --host 0.0.0.0     # or FC_VIEWER_MODE=pu
 3. **What it refuses:** every write (`POST`, `PUT`, `DELETE`) answers `405`: no pushes,
    orientation, thumbnails, themes or slicer exports. The page leaves those controls out.
    Download STL still works: it runs in the browser, from a file the page already has.
-   Imported themes stay on the LAN server.
+   Themes: the public page offers the themes imported on the LAN server, read-only (a
+   visitor's pick stays in their own browser). Import them on the LAN server: the public one
+   never fetches anything from outside.
 
    ![The public server: only the shared r2, no orient toolbar, no Send to slicer](docs/screens/16-public-viewer.png)
 4. **Caching:** revision files are sent with `Cache-Control: public, max-age=600`. After you
@@ -447,8 +449,8 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
   thumbnails, meta and `/healthz`.
 - `test/test_public.py`: the public mode: per-revision flags (patching only the keys sent,
   bad values refused), only shared names and revisions served, `latest` as the newest shared
-  one, unpublishing at once, every write `405` with nothing changed on disk, no themes or
-  exports, and a start on a read-only store.
+  one, unpublishing at once, every write `405` with nothing changed on disk, the LAN's
+  imported themes offered read-only, no exports, and a start on a read-only store.
 - `test/test_packaging.py`: the licence table against `package.json`, and `compose.yaml`.
 - `test/test_dockerfile.py`: the image's contract, read from the `Dockerfile`: bases pinned
   by digest, `npm ci --ignore-scripts`, a numeric non-root user, `/data`, the health check.

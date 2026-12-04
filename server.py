@@ -12,7 +12,8 @@ No database. Python stdlib only.
 
 --public (env FC_VIEWER_MODE=public) serves the same store read-only, for the internet: only the
 revisions a name's meta lists in "public" (set on the LAN server), only GETs. Every write answers 405,
-a name or revision that isn't public answers 404, themes and slicer exports are off, and the store
+a name or revision that isn't public answers 404, slicer exports are off, themes imported on the LAN
+server are offered but none can be imported or deleted, and the store
 can be mounted read-only. Revision files are sent with Cache-Control: public, max-age=PUBLIC_MAX_AGE,
 so a revision taken off the list stops being served by a cache within that time.
 
@@ -415,6 +416,8 @@ class Themes:
 
     def list(self):
         out = []
+        if not os.path.isdir(self.dir):  # a read-only store the LAN server never imported a theme into
+            return out
         for fn in sorted(os.listdir(self.dir)):
             if not fn.endswith(".json") or not self._path(fn[:-5]):
                 continue
@@ -543,9 +546,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_file(p, r["filename"], cache=cache) if p else self.error(404, "no such revision")
                 return self.error(404, "not found")
             if parts == ["api", "themes"]:
-                return self.send_json({"themes": [] if pub else self.server.themes.list()})
+                return self.send_json({"themes": self.server.themes.list()})
             if parts[:2] == ["api", "themes"] and len(parts) == 3:
-                t = None if pub else self.server.themes.get(parts[2])
+                t = self.server.themes.get(parts[2])
                 return self.send_json(t) if t else self.error(404, "no such theme")
             if parts == ["healthz"]:
                 os.listdir(self.store.root)
