@@ -103,6 +103,8 @@ python3 server.py --public --port 8643 --host 0.0.0.0     # or FC_VIEWER_MODE=pu
    Shared revisions get a green underline on their `r…` chip, and the model list says
    `public N`. From a script: `PUT /api/models/<name>/meta` with `{"public": [3, 4]}`
    (`null` shares nothing). The list is kept in the name's `meta.json`.
+
+   ![On the LAN server: r2 shared, its button reads Public and its chip is underlined green](docs/screens/15-share-public.png)
 2. **What the public server serves:** only names with at least one shared revision, and of
    those only the shared revisions (`latest` is the newest shared one). Comparing works
    between two shared revisions. Anything else answers 404, so it doesn't reveal which other
@@ -112,6 +114,8 @@ python3 server.py --public --port 8643 --host 0.0.0.0     # or FC_VIEWER_MODE=pu
    orientation, thumbnails, themes or slicer exports. The page leaves those controls out.
    Download STL still works: it runs in the browser, from a file the page already has.
    Imported themes stay on the LAN server.
+
+   ![The public server: only the shared r2, no orient toolbar, no Send to slicer](docs/screens/16-public-viewer.png)
 4. **Caching:** revision files are sent with `Cache-Control: public, max-age=600`. After you
    make a revision private, a cache in front (Cloudflare, say) can keep serving it for up to
    10 minutes. Anything you share can be downloaded and kept: treat Share as publishing.
