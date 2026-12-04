@@ -15,6 +15,8 @@
 #                         front (e.g. https://cad.example). Send to slicer's
 #                         download link is built from it; unset, the link uses
 #                         the request's Host header over plain http.
+#   FC_VIEWER_MODE=public the read-only public mode: only the revisions marked
+#                         public, no writes (mount /data read-only for it).
 #   FC_VIEWER_SEED_EXAMPLES=0  skip copying the two example models into an
 #                         empty store on first start.
 #

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fc-viewer: a tiny revision store + static server for the in-browser FreeCAD/STEP viewer.
 
-  python3 server.py [--host 0.0.0.0] [--port 8642] [--data ./data] [--public-url https://cad.example]
+  python3 server.py [--host 0.0.0.0] [--port 8642] [--data ./data] [--public-url https://cad.example] [--public]
 
 Settings also come from the environment: FC_VIEWER_HOST, FC_VIEWER_PORT, FC_VIEWER_DATA and
 FC_VIEWER_PUBLIC_URL. Set the public URL when a reverse proxy (TLS, another host name) sits in
@@ -9,6 +9,12 @@ front: the Send-to-slicer link is built from it instead of the request's Host he
 
 Revisions are plain files: <data>/store/<name>/<n>.<ext> plus <data>/store/<name>/revisions.json.
 No database. Python stdlib only.
+
+--public (env FC_VIEWER_MODE=public) serves the same store read-only, for the internet: only the
+revisions a name's meta lists in "public" (set on the LAN server), only GETs. Every write answers 405,
+a name or revision that isn't public answers 404, themes and slicer exports are off, and the store
+can be mounted read-only. Revision files are sent with Cache-Control: public, max-age=PUBLIC_MAX_AGE,
+so a revision taken off the list stops being served by a cache within that time.
 
 API
   GET  /api/models                       names, each with its revision count and latest revision
@@ -21,8 +27,11 @@ API
   GET  /api/models/<name>/<rev>/thumbnail   a PNG: the one rendered by the browser, else the one inside
                                            the .FCStd (thumbnails/Thumbnail.png); 404 if neither
   POST /api/models/<name>/<rev>/thumbnail   store a browser-rendered PNG beside the revision (<= 512 KiB)
-  GET  /api/models/<name>/meta           per-name metadata: {"orientation": [x, y, z, w]} (a unit quaternion)
-  PUT  /api/models/<name>/meta           set it (JSON); null clears a key. Kept in meta.json, never in the files.
+  GET  /api/models/<name>/meta           per-name metadata: {"orientation": [x, y, z, w]} (a unit quaternion),
+                                           {"public": [rev, ...]} (the revisions --public serves)
+  PUT  /api/models/<name>/meta           set the keys a JSON patch names; null clears a key. Kept in meta.json,
+                                           never in the files.
+  GET  /api/config                       {"mode": "private"} or {"mode": "public"} (--public)
   POST /api/themes/import                {"url": vscodethemes / Marketplace / Open VSX URL or pub.ext, "theme"?: n}:
                                            fetch the extension's .vsix (see themeimport.py), and either list its
                                            themes to choose from or cache the chosen one in <data>/themes/
@@ -66,6 +75,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}$")
 MAX_UPLOAD = 1 << 30  # 1 GiB
 MAX_THUMB = 512 << 10  # a 256 px PNG is ~20-80 KiB
 MAX_META = 64 << 10
+PUBLIC_MAX_AGE = 600  # seconds a cache may keep a public revision file: the most an unpublish waits
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 EXPORT_TTL = 3600
 TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm",
@@ -88,11 +98,15 @@ def safe_filename(name, default="part.stl"):
 
 
 class Store:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, read_only=False):
         self.root = os.path.join(data_dir, "store")
         self.exports = os.path.join(data_dir, "exports")
-        os.makedirs(self.root, exist_ok=True)
-        os.makedirs(self.exports, exist_ok=True)
+        if read_only:  # the public mode: the store may be a read-only mount, and nothing is written
+            if not os.path.isdir(self.root):
+                raise SystemExit(f"no store at {self.root}")
+        else:
+            os.makedirs(self.root, exist_ok=True)
+            os.makedirs(self.exports, exist_ok=True)
         self.lock = threading.Lock()
 
     # -- revisions ---------------------------------------------------------
@@ -101,24 +115,38 @@ class Store:
             raise BadRequest(f"bad name {name!r}: letters, digits, space and ._()+- only")
         return os.path.join(self.root, name)
 
-    def revisions(self, name):
+    def revisions(self, name, public_only=False):
         p = os.path.join(self._dir(name), "revisions.json")
         if not os.path.exists(p):
             return None
         with open(p) as f:
-            return json.load(f)
+            revs = json.load(f)
+        if public_only:
+            pub = self.public_revs(name)
+            revs = [r for r in revs if r["rev"] in pub]
+        return revs
 
-    def names(self):
+    def public_revs(self, name):
+        """the set of revision numbers the public mode serves"""
+        return set(self.meta(name).get("public") or [])
+
+    def is_public(self, name, rev):
+        return isinstance(rev, str) and rev.isdigit() and int(rev) in self.public_revs(name)
+
+    def names(self, public_only=False):
         out = []
         for n in sorted(os.listdir(self.root)):
             try:
-                revs = self.revisions(n)
+                revs = self.revisions(n, public_only)
             except BadRequest:
                 continue
             if revs:
                 rev = revs[-1]["rev"]
                 thumb = f"/api/models/{urllib.parse.quote(n, safe='')}/{rev}/thumbnail" if self.thumbnail(n, rev)[0] else None
-                out.append({"name": n, "revisions": len(revs), "latest": revs[-1], "thumbnail": thumb})
+                rec = {"name": n, "revisions": len(revs), "latest": revs[-1], "thumbnail": thumb}
+                if not public_only:
+                    rec["public"] = len(self.public_revs(n))
+                out.append(rec)
         out.sort(key=lambda m: m["latest"]["created"], reverse=True)
         return out
 
@@ -204,21 +232,33 @@ class Store:
             return json.load(f)
 
     def set_meta(self, name, patch):
+        """apply a patch: only the keys it names change, and null clears a key"""
         if not isinstance(patch, dict):
             raise BadRequest("meta must be a JSON object")
-        unknown = set(patch) - {"orientation"}
+        unknown = set(patch) - {"orientation", "public"}
         if unknown:
             raise BadRequest(f"unknown meta keys {sorted(unknown)}")
         q = patch.get("orientation")
         if q is not None and not valid_orientation(q):
             raise BadRequest("orientation must be a unit quaternion [x, y, z, w]")
+        pub = patch.get("public")
+        if pub is not None:
+            n = len(self.revisions(name) or [])
+            if not (isinstance(pub, list) and all(type(r) is int and 1 <= r <= n for r in pub)):
+                raise BadRequest(f"public must be a list of revision numbers (1..{n})")
         with self.lock:
             m = self.meta(name)
             old = m.get("orientation")
-            if q is None or abs(abs(q[3]) - 1) < 1e-9:
-                m.pop("orientation", None)
-            else:
-                m["orientation"] = q
+            if "orientation" in patch:
+                if q is None or abs(abs(q[3]) - 1) < 1e-9:
+                    m.pop("orientation", None)
+                else:
+                    m["orientation"] = q
+            if "public" in patch:
+                if pub:
+                    m["public"] = sorted(set(pub))
+                else:
+                    m.pop("public", None)
             if m.get("orientation") != old:
                 # every rendered thumbnail shows the old orientation now
                 for r in self.revisions(name) or []:
@@ -264,6 +304,14 @@ def public_url_from(env):
     if u.scheme not in ("http", "https") or not u.netloc or u.query or u.fragment or u.path.strip("/"):
         raise SystemExit(f"FC_VIEWER_PUBLIC_URL must be http(s)://host[:port], got {url!r}")
     return url.rstrip("/")
+
+
+def mode_from(env):
+    """FC_VIEWER_MODE: "private" (the default, the LAN server) or "public"; exits on anything else"""
+    mode = (env.get("FC_VIEWER_MODE") or "private").strip().lower()
+    if mode not in ("private", "public"):
+        raise SystemExit(f"FC_VIEWER_MODE must be private or public, got {mode!r}")
+    return mode
 
 
 def valid_orientation(q):
@@ -317,9 +365,10 @@ class Themes:
     ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,150}$")
     VSIX_TTL = 600
 
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, read_only=False):
         self.dir = os.path.join(data_dir, "themes")
-        os.makedirs(self.dir, exist_ok=True)
+        if not read_only:
+            os.makedirs(self.dir, exist_ok=True)
         self.connect = themeimport.default_connect
         self.vsix = {}  # "pub.ext" -> (time, bytes, url): kept between "choose" and "import"
         self.lock = threading.Lock()
@@ -448,39 +497,60 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    @property
+    def public(self):
+        return getattr(self.server, "public", False)
+
+    def visible_meta(self, name):
+        """a name's meta as this server shows it: the public mode keeps its list of public revisions to itself"""
+        m = self.store.meta(name)
+        return {k: v for k, v in m.items() if k != "public"} if self.public else m
+
     def do_GET(self):
         path, parts, _ = self.route()
+        pub = self.public
         try:
+            if parts == ["api", "config"]:
+                return self.send_json({"mode": "public" if pub else "private"})
             if parts[:2] == ["api", "models"]:
                 if len(parts) == 2 or parts[2] == "":
-                    return self.send_json({"models": self.store.names()})
+                    return self.send_json({"models": self.store.names(public_only=pub)})
+                name = parts[2]
+                revs = self.store.revisions(name, public_only=pub)
+                if not revs:  # also every name with no public revision, in the public mode
+                    return self.error(404, "no such name")
                 if len(parts) == 3:
-                    revs = self.store.revisions(parts[2])
-                    if not revs:
-                        return self.error(404, "no such name")
-                    revs = [dict(r, thumbnail=self.store.thumbnail(parts[2], r["rev"])[1]) for r in revs]
-                    return self.send_json({"name": parts[2], "revisions": revs, "meta": self.store.meta(parts[2])})
+                    shown = self.store.public_revs(name)
+                    revs = [dict(r, thumbnail=self.store.thumbnail(name, r["rev"])[1], **({} if pub else {"public": r["rev"] in shown}))
+                            for r in revs]
+                    return self.send_json({"name": name, "revisions": revs, "meta": self.visible_meta(name)})
                 if len(parts) == 4 and parts[3] == "meta":
-                    if not self.store.revisions(parts[2]):
-                        return self.error(404, "no such name")
-                    return self.send_json(self.store.meta(parts[2]))
+                    return self.send_json(self.visible_meta(name))
+                rev = parts[3] if len(parts) >= 4 else None
+                if pub and rev == "latest":
+                    rev = str(revs[-1]["rev"])
+                if pub and rev is not None and not self.store.is_public(name, rev):
+                    return self.error(404, "no such revision")
                 if len(parts) == 5 and parts[4] == "thumbnail":
-                    png, _ = self.store.thumbnail(parts[2], parts[3])
+                    png, _ = self.store.thumbnail(name, rev)
                     return self.send_bytes(png, "image/png") if png else self.error(404, "no thumbnail")
                 if len(parts) == 4:
-                    p, r = self.store.path(parts[2], parts[3])
-                    return self.send_file(p, r["filename"], cache="private, max-age=31536000, immutable"
-                                          if parts[3] != "latest" else "no-cache") if p else self.error(404, "no such revision")
+                    p, r = self.store.path(name, rev)
+                    if pub:
+                        cache = f"public, max-age={PUBLIC_MAX_AGE}"
+                    else:
+                        cache = "private, max-age=31536000, immutable" if rev != "latest" else "no-cache"
+                    return self.send_file(p, r["filename"], cache=cache) if p else self.error(404, "no such revision")
                 return self.error(404, "not found")
             if parts == ["api", "themes"]:
-                return self.send_json({"themes": self.server.themes.list()})
+                return self.send_json({"themes": [] if pub else self.server.themes.list()})
             if parts[:2] == ["api", "themes"] and len(parts) == 3:
-                t = self.server.themes.get(parts[2])
+                t = None if pub else self.server.themes.get(parts[2])
                 return self.send_json(t) if t else self.error(404, "no such theme")
             if parts == ["healthz"]:
                 os.listdir(self.store.root)
                 return self.send_json({"ok": True})
-            if parts[0] == "export" and len(parts) == 3:
+            if parts[0] == "export" and len(parts) == 3 and not pub:
                 p = self.store.export_path(parts[1], parts[2])
                 return self.send_file(p, parts[2]) if p else self.error(404, "export expired or unknown")
             return self.static(path)
@@ -506,16 +576,35 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest(f"body too large (max {limit} bytes)")
         return self.rfile.read(n) if n else b""
 
+    def refuse_write(self):
+        """the public mode: every write is 405, before the body is read"""
+        if not self.public:
+            return False
+        b = json.dumps({"error": "read-only"}).encode()
+        self.send_response(405)
+        self.send_header("Allow", "GET, HEAD")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(b)
+        self.close_connection = True
+        return True
+
     def do_PUT(self):
         self.do_POST()
 
     def do_DELETE(self):
+        if self.refuse_write():
+            return
         _, parts, _ = self.route()
         if parts[:2] == ["api", "themes"] and len(parts) == 3 and self.server.themes.delete(parts[2]):
             return self.send_json({"deleted": parts[2]})
         return self.error(404, "not found")
 
     def do_POST(self):
+        if self.refuse_write():
+            return
         _, parts, query = self.route()
         try:
             if parts[:2] == ["api", "models"] and len(parts) == 4 and parts[3] == "meta":
@@ -557,11 +646,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, str(e))
 
 
-def make_server(addr, data_dir, public_url=None):
+def make_server(addr, data_dir, public_url=None, public=False):
     httpd = ThreadingHTTPServer(addr, Handler)
     httpd.public_url = public_url
-    httpd.store = Store(data_dir)
-    httpd.themes = Themes(data_dir)
+    httpd.public = public
+    httpd.store = Store(data_dir, read_only=public)
+    httpd.themes = Themes(data_dir, read_only=public)
     httpd.quiet = True
     return httpd
 
@@ -573,15 +663,17 @@ def main():
     ap.add_argument("--data", default=os.environ.get("FC_VIEWER_DATA", os.path.join(ROOT, "data")))
     ap.add_argument("--public-url", default=None,
                     help="the URL browsers and the slicer use, e.g. https://cad.example (env FC_VIEWER_PUBLIC_URL)")
+    ap.add_argument("--public", action="store_true", default=mode_from(os.environ) == "public",
+                    help="read-only: serve only the revisions marked public, refuse every write (env FC_VIEWER_MODE=public)")
     a = ap.parse_args()
     public_url = public_url_from({"FC_VIEWER_PUBLIC_URL": a.public_url} if a.public_url else os.environ)
     for d in VENDOR.values():
         if not os.path.isdir(d):
             raise SystemExit(f"missing {d}: run `npm ci --ignore-scripts` first")
-    httpd = make_server((a.host, a.port), a.data, public_url)
+    httpd = make_server((a.host, a.port), a.data, public_url, public=a.public)
     httpd.quiet = False
     print(f"fc-viewer: serving http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port}/  (data: {a.data}"
-          f"{', public URL: ' + public_url if public_url else ''})", flush=True)
+          f"{', public URL: ' + public_url if public_url else ''}{', PUBLIC READ-ONLY MODE' if a.public else ''})", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -48,6 +48,10 @@ function toast(msg, ms = 4500) {
   if (ms) setTimeout(() => t.remove(), ms);
 }
 
+// the server's mode: "public" (server.py --public) serves chosen revisions read-only, so the UI
+// leaves out everything that writes: pushing, orientation, thumbnails, theme import, Send to slicer
+let PUBLIC = false;
+
 async function api(path, opts) {
   const r = await fetch(path, opts);
   const j = await r.json().catch(() => ({}));
@@ -185,9 +189,9 @@ function renderThemeCtl() {
   custom ? opt('custom', custom.name) : null,
   serverThemes.length ? h('optgroup', { label: 'Imported from URL' }, ...serverThemes.map((t) => opt('srv:' + t.id, `${t.name} (${t.type})`))) : null,
   h('option', { value: 'import' }, 'Import VS Code theme file…'),
-  h('option', { value: 'import-url' }, 'Import theme from URL…'),
+  PUBLIC ? null : h('option', { value: 'import-url' }, 'Import theme from URL…'),
   custom ? h('option', { value: 'forget' }, `Remove “${custom.name}”`) : null,
-  choice.startsWith('srv:') && serverThemes.some((t) => 'srv:' + t.id === choice) ? h('option', { value: 'forget-srv' }, `Delete cached “${activeTheme().name}”`) : null);
+  !PUBLIC && choice.startsWith('srv:') && serverThemes.some((t) => 'srv:' + t.id === choice) ? h('option', { value: 'forget-srv' }, `Delete cached “${activeTheme().name}”`) : null);
   const toggle = h('button', { class: 'btn ghost theme-toggle', title: 'Light / dark', 'aria-label': 'toggle light or dark theme',
     onclick: () => setThemeChoice(activeTheme().type === 'dark' ? 'light' : 'dark') }, activeTheme().type === 'dark' ? '☀' : '☾');
   el.replaceChildren(toggle, sel, file);
@@ -232,11 +236,12 @@ async function renderHome() {
   const app = $('#app');
   const page = h('div', { class: 'home' },
     h('h2', {}, 'Models'),
-    h('p', { class: 'lede' }, 'Every push of a name is its next revision. Open one to inspect the assembly, or compare two revisions.'));
+    h('p', { class: 'lede' }, PUBLIC ? 'Open a model to inspect the assembly, or compare two of its revisions.'
+      : 'Every push of a name is its next revision. Open one to inspect the assembly, or compare two revisions.'));
   app.replaceChildren(page);
   let models = [];
   try { models = (await api('/api/models')).models; } catch (e) { page.append(h('p', { class: 'err' }, e.message)); }
-  if (!models.length) page.append(h('p', { class: 'empty' }, 'No models yet. Push one below or with curl.'));
+  if (!models.length) page.append(h('p', { class: 'empty' }, PUBLIC ? 'Nothing is shared here yet.' : 'No models yet. Push one below or with curl.'));
   else {
     page.append(h('table', { class: 'register' },
       h('thead', {}, h('tr', {}, ['', 'Name', 'Rev', 'Latest change', 'Pushed', 'Type'].map((t) => h('th', {}, t)))),
@@ -244,13 +249,13 @@ async function renderHome() {
         h('td', { class: 'thumb' }, m.thumbnail
           ? h('img', { src: m.thumbnail, alt: '', loading: 'lazy', width: 72, height: 72, onerror: (e) => e.target.replaceWith(h('span', { class: 'nothumb' })) })
           : h('span', { class: 'nothumb', title: 'no thumbnail yet: open it once' })),
-        h('td', { class: 'name' }, m.name),
+        h('td', { class: 'name' }, m.name, m.public ? h('span', { class: 'pubtag', title: `${m.public} revision${m.public > 1 ? 's' : ''} shared by the public server` }, `public ${m.public}`) : null),
         h('td', { class: 'mono' }, `r${m.latest.rev}`),
         h('td', { class: 'msg' }, m.latest.message || h('span', { class: 'mono' }, m.latest.filename)),
         h('td', { class: 'mono', title: fmtDate(m.latest.created) }, ago(m.latest.created)),
         h('td', {}, h('span', { class: 'ext' }, m.latest.ext)))))));
   }
-  page.append(pushForm(models));
+  if (!PUBLIC) page.append(pushForm(models));
 }
 
 function pushForm(models) {
@@ -473,7 +478,7 @@ class ModelPage {
     this.viewer.setOrientation(q);
     this.viewer.fit();
     this.renderOverlays();
-    if (!save) return;
+    if (!save || PUBLIC) return;
     try {
       await api(`/api/models/${encodeURIComponent(this.name)}/meta`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ orientation: isIdentity(q) ? null : q }) });
@@ -497,11 +502,26 @@ class ModelPage {
     this.setOrientation(layFaceDown(this.orientation, n.toArray()));
   }
 
+  // ---- sharing (the LAN server) ------------------------------------------------------------
+  // a revision marked public is what server.py --public serves; the list lives in the name's meta
+  async togglePublic(rec) {
+    const on = new Set(this.meta.public || []);
+    if (on.has(rec.rev)) on.delete(rec.rev); else on.add(rec.rev);
+    try {
+      this.meta = await api(`/api/models/${encodeURIComponent(this.name)}/meta`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ public: on.size ? [...on] : null }) });
+      const pub = new Set(this.meta.public || []);
+      for (const x of this.revs) x.public = pub.has(x.rev);
+      toast(pub.has(rec.rev) ? `r${rec.rev} is public: the public server shows it` : `r${rec.rev} is private again`, 4000);
+      this.renderBar();
+    } catch (e) { toast('Could not change sharing: ' + escapeHtml(e.message)); }
+  }
+
   // ---- thumbnails ----------------------------------------------------------------------
   // after a revision is shown, render a fixed iso PNG and store it, unless it has one
   scheduleThumbnail() {
     const rec = this.rec;
-    if (this.compare || !rec || rec.thumbnail === 'rendered') return;
+    if (PUBLIC || this.compare || !rec || rec.thumbnail === 'rendered') return;
     clearTimeout(this.thumbTimer);
     this.thumbTimer = setTimeout(async () => {
       if (this.destroyed || this.rec !== rec || this.compare || this.busy) return;
@@ -525,6 +545,7 @@ class ModelPage {
     try {
       const info = await api(`/api/models/${encodeURIComponent(this.name)}`);
       this.revs = info.revisions;
+      this.meta = info.meta || {};
       const q = info.meta?.orientation;
       this.orientation = validOrientation(q) ? q : IDENTITY;
       this.viewer.orientation = this.orientation.slice();
@@ -605,12 +626,16 @@ class ModelPage {
         h('button', { class: 'btn', onclick: () => go(modelHash(this.name, this.compare.b.rev)) }, 'Done'));
     } else {
       const revs = h('div', { class: 'revs' }, this.revs.map((x) => h('button', {
-        class: 'rev' + (x.rev === rec.rev ? ' on' : ''), title: `${x.message || ''}\n${x.filename} · ${fmtDate(x.created)}`,
+        class: 'rev' + (x.rev === rec.rev ? ' on' : '') + (x.public ? ' pub' : ''),
+        title: `${x.message || ''}\n${x.filename} · ${fmtDate(x.created)}${x.public ? '\npublic' : ''}`,
         onclick: () => go(modelHash(this.name, x.rev)) }, `r${x.rev}`)));
       const prev = this.revs.filter((x) => x.rev < rec.rev).pop() || this.revs.find((x) => x.rev > rec.rev);
-      right.replaceChildren(revs,
+      const share = PUBLIC ? null : h('button', { class: 'btn' + (rec.public ? ' pub on' : ''),
+        title: rec.public ? `r${rec.rev} is shared by the public server: click to make it private` : `share r${rec.rev} on the public server (server.py --public)`,
+        onclick: () => this.togglePublic(rec) }, rec.public ? 'Public' : 'Share');
+      right.replaceChildren(...[revs, share,
         h('button', { class: 'btn', disabled: !prev, title: prev ? `compare r${Math.min(prev.rev, rec.rev)} with r${Math.max(prev.rev, rec.rev)}` : 'only one revision',
-          onclick: () => go(`${modelHash(this.name, `${Math.min(prev.rev, rec.rev)}..${Math.max(prev.rev, rec.rev)}`)}?side`) }, 'Compare'));
+          onclick: () => go(`${modelHash(this.name, `${Math.min(prev.rev, rec.rev)}..${Math.max(prev.rev, rec.rev)}`)}?side`) }, 'Compare')].filter(Boolean));
     }
   }
 
@@ -846,8 +871,8 @@ class ModelPage {
           sec ? h('button', { class: 'btn ghost', title: 'flip the side that is cut away', onclick: () => { v.setSection({ ...v.section, flip: !v.section.flip }); } }, '⇄') : null),
         h('span', { class: 'sep' }),
         h('div', { class: 'grp' }, 'explode', h('input', { type: 'range', min: 0, max: 1, step: 0.01, value: v.explode, oninput: (e) => v.setExplode(+e.target.value) })),
-        h('span', { class: 'sep' }),
-        h('div', { class: 'grp' }, 'orient', h('div', { class: 'seg' }, rot('x', 1), rot('x', -1), rot('y', 1), rot('y', -1), rot('z', 1), rot('z', -1)),
+        PUBLIC ? null : h('span', { class: 'sep' }),
+        PUBLIC ? null : h('div', { class: 'grp' }, 'orient', h('div', { class: 'seg' }, rot('x', 1), rot('x', -1), rot('y', 1), rot('y', -1), rot('z', 1), rot('z', -1)),
           h('button', { class: 'btn ghost' + (this.tool === 'layflat' ? ' on' : ''), title: 'pick a flat face to lay on the bed', onclick: () => this.setTool('layflat') }, 'Lay flat'),
           isIdentity(this.orientation) ? null : h('button', { class: 'btn ghost', title: 'back to the orientation in the file', onclick: () => this.setOrientation(IDENTITY) }, 'Reset'))),
       h('div', { class: 'toolbar' },
@@ -878,7 +903,7 @@ class ModelPage {
           h('button', { class: 'btn', onclick: () => this.isolate(n) }, 'Isolate'),
           h('button', { class: 'btn', onclick: () => this.toggleHidden(n) }, n.hidden ? 'Show' : 'Hide'),
           h('button', { class: 'btn', onclick: () => v.fit(null, leaves) }, 'Zoom'),
-          h('button', { class: 'btn primary', onclick: () => this.sendToSlicer(n, true) }, 'Send to slicer'),
+          PUBLIC ? null : h('button', { class: 'btn primary', onclick: () => this.sendToSlicer(n, true) }, 'Send to slicer'),
           h('button', { class: 'btn', onclick: () => this.sendToSlicer(n, false) }, 'Download STL')),
         h('div', { class: 'note' }, 'Exports re-tessellate at 0.01 mm / 0.1 rad, in the part\'s own frame.')));
     }
@@ -1010,7 +1035,11 @@ function mergeTransformed(list) {
 }
 
 // start (after every class above is defined)
-applyTheme();
-loadServerThemes();
-window.addEventListener('hashchange', route);
-route();
+(async () => {
+  try { PUBLIC = (await api('/api/config')).mode === 'public'; } catch { /* an older server: private */ }
+  document.body.classList.toggle('public', PUBLIC);
+  applyTheme();
+  if (!PUBLIC) loadServerThemes();
+  window.addEventListener('hashchange', route);
+  route();
+})();

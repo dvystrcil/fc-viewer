@@ -80,12 +80,65 @@ Settings are environment variables:
 | `FC_VIEWER_PORT` | `8642` | port |
 | `FC_VIEWER_DATA` | `/data` | the store, thumbnails, imported themes and slicer exports |
 | `FC_VIEWER_PUBLIC_URL` | unset | the URL browsers use, e.g. `https://cad.example` |
+| `FC_VIEWER_MODE` | `private` | `public`: the read-only public mode (see [Sharing revisions publicly](#sharing-revisions-publicly-read-only-mode)) |
 
 Set `FC_VIEWER_PUBLIC_URL` when a reverse proxy sits in front (TLS, another host name or
 port). **Send to slicer** builds its download link from it; unset, the link is
 `http://<the request's Host header>/export/…`, which is wrong behind a TLS proxy. It is
 `--public-url` on the command line. Theme import fetches from the extension registries
 directly, so the server needs outbound HTTPS to them; it does not use a proxy.
+
+## Sharing revisions publicly (read-only mode)
+
+The server above is for your LAN only: every write is open. To show chosen revisions to
+people outside, run a **second** server on the same store in read-only mode, and put only
+that one behind your reverse proxy or tunnel:
+
+```sh
+python3 server.py --public --port 8643 --host 0.0.0.0     # or FC_VIEWER_MODE=public
+```
+
+1. **Pick what to share, on the LAN server.** Open a revision and click **Share** at the top
+   right. It turns into a green **Public** (click it again to make the revision private).
+   Shared revisions get a green underline on their `r…` chip, and the model list says
+   `public N`. From a script: `PUT /api/models/<name>/meta` with `{"public": [3, 4]}`
+   (`null` shares nothing). The list is kept in the name's `meta.json`.
+2. **What the public server serves:** only names with at least one shared revision, and of
+   those only the shared revisions (`latest` is the newest shared one). Comparing works
+   between two shared revisions. Anything else answers 404, so it doesn't reveal which other
+   names exist. Revision numbers stay the same as on the LAN (r3 and r5, say), so a link
+   works on both servers.
+3. **What it refuses:** every write (`POST`, `PUT`, `DELETE`) answers `405`: no pushes,
+   orientation, thumbnails, themes or slicer exports. The page leaves those controls out.
+   Download STL still works: it runs in the browser, from a file the page already has.
+   Imported themes stay on the LAN server.
+4. **Caching:** revision files are sent with `Cache-Control: public, max-age=600`. After you
+   make a revision private, a cache in front (Cloudflare, say) can keep serving it for up to
+   10 minutes. Anything you share can be downloaded and kept: treat Share as publishing.
+5. **Read-only store:** it never writes, so mount the store read-only. It needs an existing
+   `store/` folder (start the LAN server once first).
+
+With Docker Compose, add a second service to `compose.yaml` on the same volume:
+
+```yaml
+  fc-viewer-public:
+    build: .
+    image: fc-viewer:local
+    restart: unless-stopped
+    depends_on: [fc-viewer]
+    ports:
+      - "127.0.0.1:8643:8642"   # only your proxy or tunnel connects to it
+    volumes:
+      - fc-viewer-data:/data:ro
+    read_only: true
+    environment:
+      FC_VIEWER_MODE: public
+      FC_VIEWER_SEED_EXAMPLES: "0"
+```
+
+Then point your proxy or tunnel at port 8643, never at 8642. The public server has no
+login: anyone with the address sees every shared revision. To limit it to people you name,
+put an access layer in front (Cloudflare Access, an authenticating proxy).
 
 ## Example models
 
@@ -388,6 +441,11 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
 - `test/test_server.py`: list, push, get, dedupe, bad names and types, static files and
   path traversal, exports (and their link behind a proxy via `FC_VIEWER_PUBLIC_URL`),
   thumbnails, meta and `/healthz`.
+- `test/test_public.py`: the public mode: per-revision flags (patching only the keys sent,
+  bad values refused), only shared names and revisions served, `latest` as the newest shared
+  one, unpublishing at once, every write `405` with nothing changed on disk, no themes or
+  exports, and a start on a read-only store.
+- `test/test_packaging.py`: the licence table against `package.json`, and `compose.yaml`.
 - `test/test_dockerfile.py`: the image's contract, read from the `Dockerfile`: bases pinned
   by digest, `npm ci --ignore-scripts`, a numeric non-root user, `/data`, the health check.
 - `test/test_themeimport.py`: theme import from URL, with the network mocked (redirects,
@@ -408,6 +466,12 @@ node tools/shoot.mjs http://127.0.0.1:8650 docs/screens            # the screens
 ```
 
 `check-ui.mjs` writes an orientation and resets it, so use a scratch store as above.
+`tools/check-public.mjs` needs a second server on the same store in public mode:
+
+```sh
+python3 server.py --port 8651 --data /tmp/fcv --public &
+node tools/check-public.mjs http://127.0.0.1:8650 http://127.0.0.1:8651   # Share on the LAN, read-only public page
+```
 
 CI (`.github/workflows/test.yaml`) runs `npm test` on every pull request and push to `main`.
 
@@ -416,7 +480,8 @@ CI (`.github/workflows/test.yaml`) runs `npm test` on every pull request and pus
 - No auth and no TLS. It is meant for a trusted LAN only. **Don't expose it to the internet**,
   not even behind a reverse proxy or a tunnel: anyone who can reach the server can push and
   overwrite files, change a model's orientation, delete themes and make it fetch themes from
-  the registries listed above. A read-only public mode is planned (see the issues).
+  the registries listed above. To share chosen revisions outside, use the read-only public
+  mode: [Sharing revisions publicly](#sharing-revisions-publicly-read-only-mode).
 - Theme import always takes the extension's latest version and reads only `colors`.
 - `App::Link` is handled (the linked subtree under the link's placement) but untested.
   Link arrays (`ElementCount`) are not expanded.
