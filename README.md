@@ -125,7 +125,7 @@ python3 server.py --public --port 8643 --host 0.0.0.0     # or FC_VIEWER_MODE=pu
 With Docker Compose, add a second service to `compose.yaml` on the same volume:
 
 ```yaml
-  fc-viewer-public:
+  fc-gallery:
     build: .
     image: fc-viewer:local
     restart: unless-stopped
@@ -140,9 +140,9 @@ With Docker Compose, add a second service to `compose.yaml` on the same volume:
       FC_VIEWER_SEED_EXAMPLES: "0"
 ```
 
-Then point your proxy or tunnel at port 8643, never at 8642. The public server has no
-login: anyone with the address sees every shared revision. To limit it to people you name,
-put an access layer in front (Cloudflare Access, an authenticating proxy).
+Then point your proxy or tunnel at port 8643, never at 8642. The public server (here
+`fc-gallery`) has no login: anyone with the address sees every shared revision. To limit it
+to people you name, put an access layer in front (Cloudflare Access, an authenticating proxy).
 
 ## Example models
 
