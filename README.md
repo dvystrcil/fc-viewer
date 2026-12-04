@@ -48,6 +48,20 @@ python3 tools/seed.py demo-assembly examples/demo-assembly-r1.FCStd examples/dem
 python3 tools/seed.py my-bracket ~/cad/bracket-v1.step ~/cad/bracket-v2.step
 ```
 
+### With Docker Compose
+
+```sh
+git clone https://github.com/dvystrcil/fc-viewer.git && cd fc-viewer
+docker compose up -d             # then open http://<this host>:8642
+docker compose up -d --build     # after a git pull
+```
+
+[`compose.yaml`](compose.yaml) builds the image from your checkout (no registry involved),
+keeps the store in the named volume `fc-viewer-data`, and runs with a read-only root
+filesystem. It publishes port 8642 on every interface, so your LAN can reach it. **Don't
+forward that port to the internet**: see [Limits](#limits). To keep it to one machine,
+change the port line to `"127.0.0.1:8642:8642"`. The settings below go under `environment:`.
+
 ### In a container
 
 ```sh
@@ -399,8 +413,10 @@ CI (`.github/workflows/test.yaml`) runs `npm test` on every pull request and pus
 
 ## Limits
 
-- No auth and no TLS. It is meant for a trusted LAN only. Anyone who can reach the server
-  can push files and make it fetch themes from the registries listed above.
+- No auth and no TLS. It is meant for a trusted LAN only. **Don't expose it to the internet**,
+  not even behind a reverse proxy or a tunnel: anyone who can reach the server can push and
+  overwrite files, change a model's orientation, delete themes and make it fetch themes from
+  the registries listed above. A read-only public mode is planned (see the issues).
 - Theme import always takes the extension's latest version and reads only `colors`.
 - `App::Link` is handled (the linked subtree under the link's placement) but untested.
   Link arrays (`ElementCount`) are not expanded.
@@ -425,12 +441,12 @@ committed to this repository. The server serves them from `node_modules/` as-is.
 |---|---|---|
 | three 0.176.0 | MIT | rendering |
 | occt-import-js 0.0.23 | LGPL-2.1 | STEP/IGES/BREP → triangles, in a Web Worker |
-| fflate 0.8.2 | MIT | unzipping `.FCStd` |
+| fflate 0.8.3 | MIT | unzipping `.FCStd` |
 | @fontsource/ibm-plex-mono 5.3.0 | OFL-1.1 | font, served locally |
 | @fontsource/ibm-plex-sans-condensed 5.3.0 | OFL-1.1 | font, served locally |
 | online-3d-viewer 0.18.0 | MIT | dev only, for the spike |
 | @simonwep/pickr 1.9.0, core-js 3.32.2, nanopop 2.3.0 | MIT | dev only, pulled in by online-3d-viewer |
-| playwright-core 1.59.0 | Apache-2.0 | dev only, for the headless browser scripts |
+| playwright-core 1.65.2 | Apache-2.0 | dev only, for the headless browser scripts |
 
 **occt-import-js (LGPL-2.1)** wraps Open CASCADE Technology (also LGPL-2.1). This repo
 contains none of its code: it is used unmodified as a separate library, its own `.js` and

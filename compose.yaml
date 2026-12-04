@@ -1,0 +1,30 @@
+# fc-viewer with Docker Compose: builds the image from this checkout, so there is
+# no registry to trust. From the repo root:
+#
+#   docker compose up -d        # then open http://<this host>:8642
+#   docker compose up -d --build   # after a git pull
+#
+# The store (revisions, thumbnails, themes, exports) lives in the named volume
+# fc-viewer-data. The port is published on every interface, so the LAN can reach
+# it: fc-viewer has no auth and no TLS, so don't forward it to the internet.
+# Use "127.0.0.1:8642:8642" to keep it to this machine.
+services:
+  fc-viewer:
+    build: .
+    image: fc-viewer:local
+    restart: unless-stopped
+    ports:
+      - "8642:8642"
+    volumes:
+      - fc-viewer-data:/data
+    read_only: true
+    environment:
+      # The URL browsers use, when a reverse proxy sits in front (Send to slicer
+      # builds its download link from it).
+      # FC_VIEWER_PUBLIC_URL: https://cad.example
+      # Start with an empty store instead of the two example models.
+      # FC_VIEWER_SEED_EXAMPLES: "0"
+      {}
+
+volumes:
+  fc-viewer-data:
