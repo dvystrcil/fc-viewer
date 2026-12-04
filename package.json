@@ -1,6 +1,6 @@
 {
   "name": "fc-viewer",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "description": "Minimal self-hosted CAD revision viewer (LAN, single user)",
