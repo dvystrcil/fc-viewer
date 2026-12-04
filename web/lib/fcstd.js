@@ -92,6 +92,15 @@ function links(prop) {
   return prop ? findAll(prop, 'Link').map((l) => l.attrs.value).filter(Boolean) : [];
 }
 
+// An App::Link's target: <Link value>/<LinkSub value> (older files), or <XLink name>/<XLinkSub name> (FreeCAD 1.x,
+// also for a link within the same file, file=""). A link into another file (file="x.FCStd") isn't drawn: it's null.
+function linkTarget(prop) {
+  const l = find(prop, 'Link') || find(prop, 'LinkSub');
+  if (l) return l.attrs.value || null;
+  const x = find(prop, 'XLink') || find(prop, 'XLinkSub');
+  return x && !x.attrs.file ? x.attrs.name || null : null;
+}
+
 export function buildFcstdTree(docXml, guiXml, readFile = () => null) {
   const doc = parseXml(docXml);
   const types = new Map();
@@ -109,7 +118,7 @@ export function buildFcstdTree(docXml, guiXml, readFile = () => null) {
       group: links(p.Group),
       shapeFile: find(p.Shape, 'Part')?.attrs.file || null,
       meshFile: find(p.Mesh, 'Mesh')?.attrs.file || null,
-      linked: find(p.LinkedObject, 'Link')?.attrs.value || find(p.LinkedObject, 'LinkSub')?.attrs.value || null,
+      linked: linkTarget(p.LinkedObject),
       visible: vis ? vis.attrs.value === 'true' : null,
       props: p,
     });

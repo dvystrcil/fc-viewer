@@ -67,6 +67,9 @@ async function loadFcstd(bytes, onProgress) {
   const tree = buildFcstdTree(doc, text('GuiDocument.xml'), (f) => files[f] || null);
   const parts = [];
   const jobs = [];
+  // App::Link copies point at the same .brp: tessellate each file once and share the result (the meshes' arrays
+  // are only read; each copy gets its own mesh objects and colour). The printer has ~1,000 such copies.
+  const tess = new Map();
   let done = 0, total = 0;
   const convert = (n) => {
     const out = node(n.label, { matrix: n.matrix, color: n.color, ownVisible: n.ownVisible, savedVisible: n.savedVisible, type: n.type });
@@ -89,7 +92,8 @@ async function loadFcstd(bytes, onProgress) {
       out.source = { kind: 'brep', bytes: data };
       // a .brp carries the object's own placement: undo it to export in the part's frame
       out.partFrame = n.ownPlacement ?? null;
-      jobs.push(occtRead('brep', data, DISPLAY).then((r) => {
+      if (!tess.has(n.file)) tess.set(n.file, occtRead('brep', data, DISPLAY));
+      jobs.push(tess.get(n.file).then((r) => {
         out.meshes = occtMeshes(r, n.color);
         onProgress?.(++done, total);
       }).catch((e) => { out.error = String(e); onProgress?.(++done, total); }));

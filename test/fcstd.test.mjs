@@ -138,3 +138,30 @@ test('parseBms reads a mesh kernel: points and triangles', () => {
   assert.deepEqual(Array.from(m.indices), [0, 1, 2]);
   assert.throws(() => parseBms(new ArrayBuffer(16)));
 });
+
+// App::Link copies (vt350: 981 in the printer, 4,154 in its filament unit). FreeCAD 1.x writes a link to an
+// object in the same file as <XLink file="" name="..."/>; older files as <Link value="..."/>. A link to
+// another file (file="other.FCStd") can't be drawn from this one, so it's left out.
+test('App::Links draw their target where the link is, in every form FreeCAD writes', () => {
+  const xlink = (n, file = '') => `<Property name="LinkedObject" type="App::PropertyXLink"><XLink file="${file}" stamp="" name="${n}"/></Property>`;
+  const oldlink = (n) => `<Property name="LinkedObject" type="App::PropertyLink"><Link value="${n}"/></Property>`;
+  const doc = `<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="4">
+<Objects Count="6">${obj('App::Part', 'Stand')}${obj('Part::Feature', 'Foot1')}${obj('App::Link', 'Foot2')}
+${obj('App::Link', 'Foot3')}${obj('App::Link', 'Elsewhere')}${obj('App::Link', 'Gone')}</Objects>
+<ObjectData Count="6">
+${data('Stand', label('Stand'), pl(0, 0, 0), vis('true'), group('Foot1', 'Foot2', 'Foot3', 'Elsewhere', 'Gone'))}
+${data('Foot1', label('Foot 1'), pl(10, 0, 0), vis('true'), shape('Foot1.Shape.brp'))}
+${data('Foot2', label('Foot 2'), pl(110, 0, 0), vis('true'), xlink('Foot1'))}
+${data('Foot3', label('Foot 3'), pl(210, 0, 0), vis('true'), oldlink('Foot1'))}
+${data('Elsewhere', label('From another file'), pl(0, 0, 0), vis('true'), xlink('Foot1', 'other.FCStd'))}
+${data('Gone', label('Target missing'), pl(0, 0, 0), vis('true'), xlink('NoSuchObject'))}
+</ObjectData></Document>`;
+  const stand = buildFcstdTree(doc, null).roots[0];
+  assert.deepEqual(stand.children.map((n) => n.label), ['Foot 1', 'Foot 2', 'Foot 3']);
+  for (const [i, x] of [[1, 100], [2, 200]]) {
+    const link = stand.children[i];
+    assert.equal(link.children[0].kind, 'shape');
+    assert.equal(link.children[0].file, 'Foot1.Shape.brp');   // the target's shape, drawn again
+    assert.deepEqual(link.matrix.slice(12, 15), [x, 0, 0]);   // link placement after undoing the target's own
+  }
+});

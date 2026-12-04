@@ -459,7 +459,8 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
 - `test/bundle.test.mjs`: a bundle's files, their order and labels, with and without
   `bundle.json`, and the bundles it refuses.
 - `test/fcstd.test.mjs`: the XML reader; the tree (nesting, decoded labels, Body features
-  dropped, container matrices, mesh placement, saved visibility, colours); the placement
+  dropped, container matrices, mesh placement, saved visibility, colours, App::Link copies
+  in each form FreeCAD writes, `<Link>` and FreeCAD 1.x's `<XLink file="">`); the placement
   maths; the `.bms` parser.
 - `test/compare.test.mjs`: signatures and same/moved/changed/added/removed, and tolerance
   to tessellation noise.
@@ -500,6 +501,7 @@ python3 tools/seed.py --data /tmp/fcv demo-assembly-step examples/demo-assembly-
 node tools/check-ui.mjs http://127.0.0.1:8650                     # pan, views, navigator, pivot, measure, lay flat
 node tools/check-export.mjs http://127.0.0.1:8650 demo-assembly 2 Pin   # Send to slicer -> a valid STL
 node tools/check-bundle.mjs http://127.0.0.1:8650                 # a .zip of two files: one tree, compares part by part
+node tools/check-links.mjs http://127.0.0.1:8650                  # an App::Link copy (XLink) draws, placed by the link
 node tools/shoot.mjs http://127.0.0.1:8650 docs/screens            # the screenshots in docs/screens/
 ```
 
