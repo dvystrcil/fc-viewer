@@ -163,9 +163,19 @@ class PublicMode(Base):
         self.assertEqual(sorted(os.walk(self.tmp.name)), before)
         self.assertEqual(self.lan.json("GET", "/api/models/bracket/meta")[1]["public"], [1, 3])
 
-    def test_no_themes_and_no_exports(self):
-        self.assertEqual(self.pub.json("GET", "/api/themes")[1], {"themes": []})
+    def test_themes_imported_on_the_lan_are_offered_read_only(self):
+        theme = {"id": "pub-ext-dark", "name": "Dark", "type": "dark", "vars": {"--paper": "#000"},
+                 "source": {"extension": "pub.ext"}}
+        with open(os.path.join(self.tmp.name, "themes", "pub-ext-dark.json"), "w") as f:
+            json.dump(theme, f)
+        self.assertEqual(self.pub.json("GET", "/api/themes")[1],
+                         {"themes": [{"id": "pub-ext-dark", "name": "Dark", "type": "dark", "extension": "pub.ext"}]})
+        self.assertEqual(self.pub.json("GET", "/api/themes/pub-ext-dark")[1], theme)
         self.assertEqual(self.pub.req("GET", "/api/themes/anything")[0], 404)
+        self.assertEqual(self.pub.req("DELETE", "/api/themes/pub-ext-dark")[0], 405)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, "themes", "pub-ext-dark.json")))
+
+    def test_no_slicer_exports(self):
         self.assertEqual(self.pub.req("GET", "/export/abcdefgh/a.stl")[0], 404)
 
     def test_still_serves_the_app_and_healthz(self):
@@ -193,6 +203,7 @@ class ReadOnlyStore(unittest.TestCase):
             try:
                 self.assertEqual(pub.req("GET", "/api/models/bracket/1")[2], b"one")
                 self.assertEqual(pub.json("GET", "/healthz")[1], {"ok": True})
+                self.assertEqual(pub.json("GET", "/api/themes")[1], {"themes": []})
             finally:
                 pub.close()
         finally:

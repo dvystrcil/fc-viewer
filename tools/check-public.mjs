@@ -69,6 +69,11 @@ await ghLink('public');
 check(home.includes('demo-assembly') && !home.includes('demo-assembly-step'), 'public: lists only the shared name');
 check(!home.includes('public 1'), 'public: no sharing badge');
 check(!(await page.locator('.theme-sel option').allTextContents()).some((t) => /from URL|Delete cached/.test(t)), 'public: no theme import from URL');
+const themeNames = async (base) => (await (await fetch(base + '/api/themes')).json()).themes.map((x) => `${x.name} (${x.type})`);
+const lanThemes = await themeNames(lan);
+const offered = await page.locator('.theme-sel optgroup[label="Imported from URL"] option').allTextContents();
+check(lanThemes.length > 0 && JSON.stringify(offered) === JSON.stringify(lanThemes),
+  'public: offers the themes imported on the LAN, read-only', `LAN ${JSON.stringify(lanThemes)}, offered ${JSON.stringify(offered)}`);
 await shot('public-home');
 await open(pub, '#/m/demo-assembly/2');
 check(await page.evaluate(() => !!window.__viewer?.loaded), 'public: r2 loads');

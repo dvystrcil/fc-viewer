@@ -1039,7 +1039,7 @@ function mergeTransformed(list) {
   try { PUBLIC = (await api('/api/config')).mode === 'public'; } catch { /* an older server: private */ }
   document.body.classList.toggle('public', PUBLIC);
   applyTheme();
-  if (!PUBLIC) loadServerThemes();
+  loadServerThemes();   // the public server offers the LAN's imported themes, read-only
   window.addEventListener('hashchange', route);
   route();
 })();
