@@ -439,7 +439,7 @@ committed to this repository. The server serves them from `node_modules/` as-is.
 
 | Package | Licence | Use |
 |---|---|---|
-| three 0.176.0 | MIT | rendering |
+| three 0.187.0 | MIT | rendering |
 | occt-import-js 0.0.23 | LGPL-2.1 | STEP/IGES/BREP → triangles, in a Web Worker |
 | fflate 0.8.3 | MIT | unzipping `.FCStd` |
 | @fontsource/ibm-plex-mono 5.3.0 | OFL-1.1 | font, served locally |
