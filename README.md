@@ -20,6 +20,9 @@ small Python standard-library program that stores the files and their revisions.
 
 Status: a working prototype. It has no auth and no TLS.
 
+**See it live:** <https://fc-gallery.sirddail.net>. This is what the public-facing site
+looks like: the read-only mode below, showing the revisions shared from my own fc-viewer.
+
 ![The example assembly: a nested tree on the left, the model in the 3D view](docs/screens/02-assembly.png)
 
 ## Requirements
@@ -92,7 +95,8 @@ directly, so the server needs outbound HTTPS to them; it does not use a proxy.
 
 The server above is for your LAN only: every write is open. To show chosen revisions to
 people outside, run a **second** server on the same store in read-only mode, and put only
-that one behind your reverse proxy or tunnel:
+that one behind your reverse proxy or tunnel (<https://fc-gallery.sirddail.net> is one, running
+exactly this):
 
 ```sh
 python3 server.py --public --port 8643 --host 0.0.0.0     # or FC_VIEWER_MODE=public
