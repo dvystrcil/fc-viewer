@@ -13,7 +13,7 @@
     "@fontsource/ibm-plex-sans-condensed": "5.3.0",
     "fflate": "0.8.3",
     "occt-import-js": "0.0.23",
-    "three": "0.176.0"
+    "three": "0.187.0"
   },
   "devDependencies": {
     "online-3d-viewer": "0.18.0",
