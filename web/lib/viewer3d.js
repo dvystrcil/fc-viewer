@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 import { CadControls, lookFrom, forwardOf } from './controls.js';
 import { VIEWS, viewUp } from './navcube.js';
+import { explodeOffset } from './explode.js';
 
 const DEFAULT_COLOR = [150, 158, 168];
 export const STATUS_COLORS = { same: 0xb9b4a8, moved: 0x8a5cd1, changed: 0xe5531a, added: 0x2e9e5b, removed: 0xc2304a };
@@ -231,7 +232,9 @@ export class Viewer3D {
       const walk = (n, parentCenter, parentInner) => {
         n.outer.position.set(0, 0, 0);
         if (f > 0 && n.center0 && parentCenter) {
-          v.copy(n.center0).sub(parentCenter).multiplyScalar(f * 1.6);
+          // radial from the parent's centre, or along the part's own ExplodeDirection (explode.js)
+          v.fromArray(explodeOffset({ center: n.center0.toArray(), parentCenter: parentCenter.toArray(), dir: n.explode,
+            rootQ: this.orientation }, f));
           // world offset -> the parent's local frame
           parentInner.updateMatrixWorld(true);
           parentInner.matrixWorld.decompose(new THREE.Vector3(), q, new THREE.Vector3());

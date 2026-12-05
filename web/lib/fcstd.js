@@ -88,6 +88,28 @@ function props(objEl) {
   return out;
 }
 
+// An App::PropertyVector's value, or null.
+function vector(prop) {
+  const v = find(prop, 'PropertyVector');
+  return v ? [+v.attrs.valueX || 0, +v.attrs.valueY || 0, +v.attrs.valueZ || 0] : null;
+}
+
+// An App::PropertyEnumeration's current value, when the list is saved with it (CustomEnumList), or null.
+function enumValue(prop) {
+  const i = find(prop, 'Integer')?.attrs.value;
+  const list = find(prop, 'CustomEnumList');
+  return list && i !== undefined ? children(list, 'Enum')[+i]?.attrs.value ?? null : null;
+}
+
+// The parts-list entry: the object's BOM string; for a Fasteners-workbench part without one, its own label (FreeCAD's
+// "007" uniqueness suffix dropped) and its standard, e.g. "M3x12-Screw ISO7380-1".
+function bomEntry(o) {
+  const own = find(o.props.BOM, 'String')?.attrs.value;
+  if (own) return decodeStepName(own);
+  const std = o.type === 'Part::FeaturePython' ? enumValue(o.props.Type) : null;
+  return std ? `${o.label.replace(/\d{3}$/, '')} ${std}` : null;
+}
+
 function links(prop) {
   return prop ? findAll(prop, 'Link').map((l) => l.attrs.value).filter(Boolean) : [];
 }
@@ -160,7 +182,8 @@ export function buildFcstdTree(docXml, guiXml, readFile = () => null) {
     if (!isPart(o) || seen.has(name)) return null;
     const own = o.visible !== false;
     const node = { name, label: o.label, type: o.type, kind: 'group', file: null, matrix: null,
-      ownVisible: own, savedVisible: own && parentVisible, color: o.color ?? null, children: [] };
+      ownVisible: own, savedVisible: own && parentVisible, color: o.color ?? null, children: [],
+      explode: vector(o.props.ExplodeDirection), bom: bomEntry(o) };
     const next = new Set(seen).add(name);
     if (CONTAINERS.has(o.type)) {
       if (o.type !== 'App::DocumentObjectGroup') node.matrix = placementMatrix(o.placement);

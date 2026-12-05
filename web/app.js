@@ -11,6 +11,7 @@ import { KEYS, VIEWS, NAV_SCALE, pickCube, drawNavCube } from './lib/navcube.js'
 import { orbitAbout } from './lib/controls.js';
 import { MeasureTool, topologyOf } from './lib/measuretool.js';
 import { faceInfo } from './lib/measure.js';
+import { partsList } from './lib/explode.js';
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const h = (tag, attrs = {}, ...kids) => {
@@ -776,8 +777,19 @@ class ModelPage {
         h('button', { class: 'btn ghost', title: 'show every part', onclick: () => this.setShowAll(true) }, 'Show all'),
         h('button', { class: 'btn ghost' + (allShown === false ? ' on' : ''), title: 'the visibility saved in the file', onclick: () => this.setShowAll(false) }, 'As saved'),
         h('button', { class: 'btn ghost', title: 'collapse the tree', onclick: () => { this.expanded.clear(); this.renderTreeBody(body); } }, '−')),
+      this.renderPartsList(m),
       body);
     this.renderTreeBody(body);
+  }
+
+  // the parts list: the file's BOM entries, counted (explode.js); nothing when the file has none
+  renderPartsList(m) {
+    const list = partsList(m.roots);
+    if (!list.length) return null;
+    const total = list.reduce((s, r) => s + r.count, 0);
+    return h('details', { class: 'bom', open: this.bomOpen ?? true, ontoggle: (e) => { this.bomOpen = e.target.open; } },
+      h('summary', {}, `Parts list · ${total} items`),
+      h('table', {}, ...list.map((r) => h('tr', {}, h('td', { class: 'q' }, `${r.count} ×`), h('td', {}, r.name)))));
   }
 
   renderTreeBody(body) {

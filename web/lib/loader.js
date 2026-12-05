@@ -1,7 +1,7 @@
 // Turn a revision file (.FCStd / .step / .iges / .brep / .stl) into one uniform model:
 //   { roots: [Node], parts: [Node] }
 //   Node = { id, label, kind: 'group'|'part', matrix (column-major or null), color,
-//            ownVisible, savedVisible, children, meshes: [{positions, normals, index, faces, color}],
+//            ownVisible, savedVisible, children, explode ([x,y,z] or null), bom (parts-list entry or null), meshes: [{positions, normals, index, faces, color}],
 //            (faces: occt's brep_faces as flat [first, last, ...] triangle ranges, or null for meshes)
 //            source: how to re-tessellate this part finer for export }
 import { unzipSync } from '/vendor/fflate/browser.js';
@@ -72,7 +72,8 @@ async function loadFcstd(bytes, onProgress) {
   const tess = new Map();
   let done = 0, total = 0;
   const convert = (n) => {
-    const out = node(n.label, { matrix: n.matrix, color: n.color, ownVisible: n.ownVisible, savedVisible: n.savedVisible, type: n.type });
+    const out = node(n.label, { matrix: n.matrix, color: n.color, ownVisible: n.ownVisible, savedVisible: n.savedVisible, type: n.type,
+      explode: n.explode ?? null, bom: n.bom ?? null });
     if (n.kind === 'group') {
       out.children = n.children.map(convert);
       return out;
