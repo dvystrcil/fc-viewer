@@ -17,6 +17,11 @@ server are offered but none can be imported or deleted, and the store
 can be mounted read-only. Revision files are sent with Cache-Control: public, max-age=PUBLIC_MAX_AGE,
 so a revision taken off the list stops being served by a cache within that time.
 
+Static files carry an ETag (a hash of their content) and answer a matching If-None-Match with 304.
+The app's own files are no-cache. The vendored libraries are also served at
+/vendor/<name>@<version>/ (version from node_modules/<package>/package.json), cached for a year as
+immutable; the app's .html/.js/.css are sent with their /vendor/<name>/ references pinned to it.
+
 API
   GET  /api/models                       names, each with its revision count and latest revision
   GET  /api/models/<name>                that name's revisions (rev, filename, ext, message, created, size)
@@ -64,13 +69,22 @@ import themeimport
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ROOT, "web")
-VENDOR = {  # url prefix -> directory (served read-only, no listing)
-    "/vendor/three/": os.path.join(ROOT, "node_modules", "three"),
-    "/vendor/occt/": os.path.join(ROOT, "node_modules", "occt-import-js", "dist"),
-    "/vendor/fflate/": os.path.join(ROOT, "node_modules", "fflate", "esm"),
-    "/vendor/fonts/plex-sans/": os.path.join(ROOT, "node_modules", "@fontsource", "ibm-plex-sans-condensed", "files"),
-    "/vendor/fonts/plex-mono/": os.path.join(ROOT, "node_modules", "@fontsource", "ibm-plex-mono", "files"),
+NODE_MODULES = os.path.join(ROOT, "node_modules")
+VENDOR = {  # /vendor/<name>/ -> (npm package, its directory served read-only, no listing)
+    "three": ("three", ""),
+    "occt": ("occt-import-js", "dist"),
+    "fflate": ("fflate", "esm"),
+    "fonts/plex-sans": ("@fontsource/ibm-plex-sans-condensed", "files"),
+    "fonts/plex-mono": ("@fontsource/ibm-plex-mono", "files"),
 }
+# Caching (issue #28). Every static file carries a strong ETag (a hash of what is sent), so a
+# conditional GET answers 304. The app's own code is no-cache: checked on every load, so a release
+# shows on the next visit. Vendor files are also served at /vendor/<name>@<version>/, the version
+# read from the package's package.json, and those are cached for a year: the app's files are sent
+# with their /vendor/<name>/ references rewritten to that path, so bumping a library changes its URL.
+IMMUTABLE = "public, max-age=31536000, immutable"
+APP_TEXT = {".html", ".js", ".mjs", ".css"}  # app files whose /vendor/ references are rewritten
+VENDOR_REF = re.compile(r"/vendor/(" + "|".join(re.escape(n) for n in sorted(VENDOR, key=len, reverse=True)) + r")/")
 MODEL_EXTS = {"step", "stp", "fcstd", "brep", "brp", "iges", "igs", "stl", "zip"}
 BUNDLE_MANIFEST = "bundle.json"
 
@@ -117,10 +131,76 @@ EXPORT_TTL = 3600
 TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm",
          ".css": "text/css", ".html": "text/html; charset=utf-8", ".json": "application/json",
          ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".stl": "model/stl", ".3mf": "model/3mf"}
+VENDOR_PATH = re.compile(r"^/vendor/(" + "|".join(re.escape(n) for n in sorted(VENDOR, key=len, reverse=True))
+                         + r")(?:@([^/]+))?/(.+)$")
+
+
+def content_type(path):
+    return TYPES.get(os.path.splitext(path)[1].lower()) or mimetypes.guess_type(path)[0] or "application/octet-stream"
 
 
 class BadRequest(Exception):
     pass
+
+
+def vendor_version(name):
+    """the installed version of /vendor/<name>/'s package, from its package.json"""
+    with open(os.path.join(NODE_MODULES, VENDOR[name][0], "package.json")) as f:
+        return json.load(f)["version"]
+
+
+def vendor_dir(name):
+    pkg, sub = VENDOR[name]
+    return os.path.join(NODE_MODULES, pkg, sub)
+
+
+def versioned_vendor(text):
+    """an app file's text with each /vendor/<name>/ reference pinned to /vendor/<name>@<version>/"""
+    versions = {}
+    def pin(m):
+        n = m.group(1)
+        if n not in versions:
+            versions[n] = vendor_version(n)
+        return f"/vendor/{n}@{versions[n]}/"
+    return VENDOR_REF.sub(pin, text)
+
+
+_etags = {}  # (path, size, mtime_ns, inode) -> ETag of that file's bytes
+_etags_lock = threading.Lock()
+
+
+def etag_of(data):
+    return '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+
+
+def file_etag(path):
+    """a strong ETag from the file's content, hashed once per process for each size+mtime+inode.
+    Not size+mtime alone: npm and some image builds pin every mtime, so two releases of a file of
+    the same size would look the same."""
+    st = os.stat(path)
+    key = (path, st.st_size, st.st_mtime_ns, st.st_ino)
+    with _etags_lock:
+        if key in _etags:
+            return _etags[key]
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    tag = '"' + h.hexdigest()[:32] + '"'
+    with _etags_lock:
+        _etags[key] = tag
+    return tag
+
+
+def etag_matches(if_none_match, etag):
+    """If-None-Match against our ETag, with the weak comparison RFC 9110 asks for: a cache that
+    compressed the response may send it back as W/"..." """
+    if if_none_match is None:
+        return False
+    if if_none_match.strip() == "*":
+        return True
+    strip = lambda t: t.strip()[2:] if t.strip().startswith("W/") else t.strip()
+    return strip(etag) in (strip(t) for t in if_none_match.split(","))
 
 
 def safe_filename(name, default="part.stl"):
@@ -501,22 +581,40 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
-    def send_bytes(self, data, ctype, cache="no-cache"):
+    def not_modified(self, etag, cache):
+        """answer 304 if the request's If-None-Match holds this ETag"""
+        if not etag_matches(self.headers.get("If-None-Match"), etag):
+            return False
+        self.send_response(304)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        return True
+
+    def send_bytes(self, data, ctype, cache="no-cache", etag=None):
+        if etag and self.not_modified(etag, cache):
+            return
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache)
+        if etag:
+            self.send_header("ETag", etag)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def send_file(self, path, download_name=None, cache="no-cache"):
-        ctype = TYPES.get(os.path.splitext(path)[1].lower()) or mimetypes.guess_type(path)[0] or "application/octet-stream"
+    def send_file(self, path, download_name=None, cache="no-cache", etag=None):
+        if etag and self.not_modified(etag, cache):
+            return
+        ctype = content_type(path)
         size = os.path.getsize(path)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", cache)
+        if etag:
+            self.send_header("ETag", etag)
         if download_name:
             q = urllib.parse.quote(download_name)
             self.send_header("Content-Disposition", f"attachment; filename=\"{safe_filename(download_name)}\"; filename*=UTF-8''{q}")
@@ -598,17 +696,37 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, str(e))
 
     def static(self, path):
-        for prefix, d in VENDOR.items():
-            if path.startswith(prefix):
-                return self.serve_under(d, path[len(prefix):])
-        return self.serve_under(WEB, "index.html" if path in ("/", "") else path.lstrip("/"))
+        m = VENDOR_PATH.match(path)
+        if m:
+            name, version, rel = m.group(1), m.group(2), m.group(3)
+            if version is None:  # the unversioned path: still served, for a page from before #28
+                return self.serve_under(vendor_dir(name), rel)
+            if version != vendor_version(name):
+                return self.error(404, "not this version")
+            return self.serve_under(vendor_dir(name), rel, cache=IMMUTABLE)
+        if path.startswith("/vendor/"):
+            return self.error(404, "not found")
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        p = self.resolve_under(WEB, rel)
+        if p is None:
+            return self.error(404, "not found")
+        if os.path.splitext(p)[1].lower() in APP_TEXT:
+            with open(p, encoding="utf-8") as f:
+                data = versioned_vendor(f.read()).encode()
+            return self.send_bytes(data, content_type(p), etag=etag_of(data))
+        return self.send_file(p, etag=file_etag(p))
 
-    def serve_under(self, base, rel):
+    @staticmethod
+    def resolve_under(base, rel):
         base = os.path.realpath(base)
         p = os.path.realpath(os.path.join(base, urllib.parse.unquote(rel)))
-        if not p.startswith(base + os.sep) or not os.path.isfile(p):
+        return p if p.startswith(base + os.sep) and os.path.isfile(p) else None
+
+    def serve_under(self, base, rel, cache="no-cache"):
+        p = self.resolve_under(base, rel)
+        if p is None:
             return self.error(404, "not found")
-        return self.send_file(p)
+        return self.send_file(p, cache=cache, etag=file_etag(p))
 
     def read_body(self, limit=MAX_UPLOAD):
         n = int(self.headers.get("Content-Length") or 0)
@@ -707,7 +825,7 @@ def main():
                     help="read-only: serve only the revisions marked public, refuse every write (env FC_VIEWER_MODE=public)")
     a = ap.parse_args()
     public_url = public_url_from({"FC_VIEWER_PUBLIC_URL": a.public_url} if a.public_url else os.environ)
-    for d in VENDOR.values():
+    for d in map(vendor_dir, VENDOR):
         if not os.path.isdir(d):
             raise SystemExit(f"missing {d}: run `npm ci --ignore-scripts` first")
     httpd = make_server((a.host, a.port), a.data, public_url, public=a.public)

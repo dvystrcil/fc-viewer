@@ -109,6 +109,17 @@ class PublicMode(Base):
         self.lan.req("POST", "/api/models/bracket/3/thumbnail", PNG)
         self.start_public()
 
+    def test_static_caching_is_the_same_as_on_the_lan(self):
+        """issue #28: the gallery behind Cloudflare gets validators, no-cache app code, immutable vendor files"""
+        with open(os.path.join(server.ROOT, "node_modules", "occt-import-js", "package.json")) as f:
+            wasm = f"/vendor/occt@{json.load(f)['version']}/occt-import-js.wasm"
+        self.assertIn(wasm.rsplit("/", 1)[0] + "/", self.pub.req("GET", "/occt-worker.js")[2].decode())
+        for path, cache in (("/", "no-cache"), ("/app.js", "no-cache"), (wasm, "public, max-age=31536000, immutable")):
+            st, h, _ = self.pub.req("GET", path)
+            self.assertEqual((st, h["Cache-Control"]), (200, cache), path)
+            st, _, body = self.pub.req("GET", path, headers={"If-None-Match": h["ETag"]})
+            self.assertEqual((st, body), (304, b""), path)
+
     def test_mode_is_public(self):
         self.assertEqual(self.pub.json("GET", "/api/config")[1], {"mode": "public"})
 
