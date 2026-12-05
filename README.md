@@ -125,6 +125,14 @@ python3 server.py --public --port 8643 --host 0.0.0.0     # or FC_VIEWER_MODE=pu
 4. **Caching:** revision files are sent with `Cache-Control: public, max-age=600`. After you
    make a revision private, a cache in front (Cloudflare, say) can keep serving it for up to
    10 minutes. Anything you share can be downloaded and kept: treat Share as publishing.
+   The page itself (`/`, `app.js`, `lib/`, `style.css`, the worker) is sent `no-cache` with an
+   ETag, so a browser checks it on every visit and gets a cheap `304` when nothing changed: a new
+   release shows on the next load. The libraries under `/vendor/` are requested at a path with
+   their version in it (`/vendor/occt@0.0.23/occt-import-js.wasm`; the server reads the version
+   from `node_modules` and writes it into the page) and are cached for a year, `immutable`, so
+   the 7.6 MB wasm is downloaded once per version. A CDN in front must pass the origin's
+   `Cache-Control` through: on Cloudflare, set Browser Cache TTL to "Respect Existing Headers"
+   (or a cache rule that does) for the gallery's host name, or it rewrites `no-cache` to hours.
 5. **Read-only store:** it never writes, so mount the store read-only. It needs an existing
    `store/` folder (start the LAN server once first).
 
@@ -616,6 +624,6 @@ upright, with its wave on hover. It's inlined in `web/index.html`, not installed
 contains none of its code: it is used unmodified as a separate library, its own `.js` and
 `.wasm` files loaded by a Web Worker. If you redistribute fc-viewer together with
 `node_modules` (for example in a container image), the LGPL asks you to keep the library
-replaceable (it is: separate files at `/vendor/occt/`), to include its licence texts
+replaceable (it is: separate files at `/vendor/occt@<version>/`), to include its licence texts
 (`node_modules/occt-import-js/dist/license.occt-import-js.txt` and `license.occt.txt`),
 and to say where its source is (<https://github.com/kovacsv/occt-import-js>).

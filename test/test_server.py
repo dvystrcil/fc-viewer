@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
@@ -121,6 +122,103 @@ class Api(unittest.TestCase):
         self.assertEqual(self.req("GET", "/vendor/occt/occt-import-js.wasm")[1]["Content-Type"], "application/wasm")
         self.assertEqual(self.req("GET", "/vendor/occt/../../../package.json")[0], 404)
         self.assertEqual(self.req("GET", "/lib/../../server.py")[0], 404)
+
+    # --- caching (issue #28) -------------------------------------------------
+
+    APP_CODE = ("/", "/app.js", "/lib/fcstd.js", "/lib/loader.js", "/style.css", "/occt-worker.js")
+
+    @staticmethod
+    def version(pkg):
+        with open(os.path.join(server.ROOT, "node_modules", pkg, "package.json")) as f:
+            return json.load(f)["version"]
+
+    def wasm(self):
+        return f"/vendor/occt@{self.version('occt-import-js')}/occt-import-js.wasm"
+
+    def test_static_files_carry_an_etag(self):
+        for path in self.APP_CODE + (self.wasm(), "/vendor/three/build/three.module.js"):
+            st, h, _ = self.req("GET", path)
+            self.assertEqual(st, 200, path)
+            self.assertRegex(h["ETag"] or "", r'^"[^"]+"$', path)
+            self.assertEqual(self.req("HEAD", path)[1]["ETag"], h["ETag"], path)
+
+    def test_a_matching_conditional_get_is_304_without_a_body_and_a_stale_one_200(self):
+        for path in ("/app.js", self.wasm()):
+            etag = self.req("GET", path)[1]["ETag"]
+            # a cache that compressed the response weakens the tag (W/"..."); If-None-Match compares weakly
+            for inm in (etag, "W/" + etag, f'"other", {etag}', "*"):
+                st, h, body = self.req("GET", path, headers={"If-None-Match": inm})
+                self.assertEqual((st, body), (304, b""), (path, inm))
+                self.assertEqual(h["ETag"], etag)
+                self.assertTrue(h["Cache-Control"])
+            st, _, body = self.req("GET", path, headers={"If-None-Match": '"stale"'})
+            self.assertEqual(st, 200, path)
+            self.assertTrue(body)
+
+    def test_the_etag_follows_the_content(self):
+        with tempfile.TemporaryDirectory() as web:
+            with open(os.path.join(web, "app.js"), "w") as f:
+                f.write("one")
+            with unittest.mock.patch.object(server, "WEB", web):
+                e1 = self.req("GET", "/app.js")[1]["ETag"]
+                # same size, mtime pinned: what a build that fixes every mtime would give
+                with open(os.path.join(web, "app.js"), "w") as f:
+                    f.write("two")
+                os.utime(os.path.join(web, "app.js"), ns=(0, 0))
+                st, h, body = self.req("GET", "/app.js", headers={"If-None-Match": e1})
+        self.assertEqual((st, body), (200, b"two"))
+        self.assertNotEqual(h["ETag"], e1)
+
+    def test_app_code_stays_no_cache(self):
+        for path in self.APP_CODE:
+            self.assertEqual(self.req("GET", path)[1]["Cache-Control"], "no-cache", path)
+
+    def test_the_app_asks_for_versioned_vendor_urls(self):
+        v = {k: self.version(p) for k, p in (("three", "three"), ("occt", "occt-import-js"), ("fflate", "fflate"),
+                                             ("sans", "@fontsource/ibm-plex-sans-condensed"),
+                                             ("mono", "@fontsource/ibm-plex-mono"))}
+        page = self.req("GET", "/")[2].decode()
+        self.assertIn(f'"three": "/vendor/three@{v["three"]}/build/three.module.js"', page)
+        self.assertIn(f'"three/addons/": "/vendor/three@{v["three"]}/examples/jsm/"', page)
+        worker = self.req("GET", "/occt-worker.js")[2].decode()
+        self.assertIn(f"importScripts('/vendor/occt@{v['occt']}/occt-import-js.js')", worker)
+        self.assertIn(f"'/vendor/occt@{v['occt']}/' + p", worker)  # where the worker fetches the wasm
+        self.assertIn(f"from '/vendor/fflate@{v['fflate']}/browser.js'", self.req("GET", "/lib/loader.js")[2].decode())
+        css = self.req("GET", "/style.css")[2].decode()
+        self.assertIn(f"/vendor/fonts/plex-sans@{v['sans']}/", css)
+        self.assertIn(f"/vendor/fonts/plex-mono@{v['mono']}/", css)
+        # and nothing the app serves still names an unversioned vendor path
+        for root, _, files in os.walk(server.WEB):
+            for fn in files:
+                rel = os.path.relpath(os.path.join(root, fn), server.WEB).replace(os.sep, "/")
+                body = self.req("GET", "/" + rel)[2].decode(errors="replace")
+                self.assertNotRegex(body, r"/vendor/(three|occt|fflate|fonts/plex-sans|fonts/plex-mono)/", rel)
+
+    def test_versioned_vendor_files_are_immutable_and_a_wrong_version_404(self):
+        three = f"/vendor/three@{self.version('three')}/build/three.module.js"
+        for path in (self.wasm(), three):
+            st, h, _ = self.req("GET", path)
+            self.assertEqual((st, h["Cache-Control"]), (200, "public, max-age=31536000, immutable"), path)
+        self.assertEqual(self.req("GET", self.wasm())[1]["Content-Type"], "application/wasm")
+        # an old page asking for another version must not get today's file cached for a year under that name
+        self.assertEqual(self.req("GET", "/vendor/three@0.0.1/build/three.module.js")[0], 404)
+        self.assertEqual(self.req("GET", f"/vendor/three@{self.version('three')}/../../package.json")[0], 404)
+        # the unversioned path still answers, revalidated every time
+        self.assertEqual(self.req("GET", "/vendor/three/build/three.module.js")[1]["Cache-Control"], "no-cache")
+
+    def test_bumping_a_vendored_library_changes_its_url(self):
+        with tempfile.TemporaryDirectory() as nm:
+            for _, (pkg, sub) in server.VENDOR.items():
+                os.makedirs(os.path.join(nm, pkg, sub), exist_ok=True)
+                with open(os.path.join(nm, pkg, "package.json"), "w") as f:
+                    json.dump({"version": "9.9.9" if pkg == "three" else "1.0.0"}, f)
+            os.makedirs(os.path.join(nm, "three", "build"))
+            with open(os.path.join(nm, "three", "build", "three.module.js"), "w") as f:
+                f.write("export {}")
+            with unittest.mock.patch.object(server, "NODE_MODULES", nm):
+                self.assertIn('"/vendor/three@9.9.9/build/three.module.js"', self.req("GET", "/")[2].decode())
+                self.assertEqual(self.req("GET", "/vendor/three@9.9.9/build/three.module.js")[0], 200)
+                self.assertEqual(self.req("GET", f"/vendor/three@{self.version('three')}/build/three.module.js")[0], 404)
 
     # --- slicer exports ----------------------------------------------------
 
