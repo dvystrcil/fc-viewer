@@ -115,6 +115,11 @@ main { position: fixed; inset: var(--bar) 0 0 0; }
 .side-tools .count { margin-right: auto; }
 .side-tools button { font: 12px var(--mono); padding: 2px 7px; }
 .tree { overflow: auto; flex: 1; padding: 4px 0 30px; user-select: none; }
+.bom { border-bottom: 1px solid var(--rule); padding: 6px 10px; font-size: 13px; max-height: 40%; overflow: auto; flex-shrink: 0; }
+.bom summary { font: 12px var(--mono); color: var(--ink-2); cursor: pointer; }
+.bom table { border-collapse: collapse; margin-top: 4px; width: 100%; }
+.bom td { padding: 1px 0; vertical-align: top; }
+.bom td.q { font: 12px var(--mono); color: var(--ink-2); white-space: nowrap; padding-right: 8px; text-align: right; width: 1%; }
 .row-t { display: flex; align-items: center; height: 27px; padding-right: 6px; cursor: pointer; position: relative; font-size: 14px; }
 .row-t:hover { background: var(--hover); }
 .row-t.sel { background: var(--select-bg); color: var(--select-fg); box-shadow: inset 3px 0 0 var(--select); }

@@ -186,11 +186,14 @@ run `FreeCAD tools/make-examples.py` from the repo root for coloured parts, or
   - **Show all** (the default) shows every part. **As saved** uses the visibility
     stored in the file, so parts that FreeCAD saved hidden stay hidden.
   - **Filter parts** searches by name.
+  - **Parts list**, above the tree, when the file has one (see
+    [Build guides](#build-guides-parts-list-and-explode-directions)): each entry and how many.
   - The two toolbars at the bottom:
     - lower: **Fit**, the views (**front back left right top bottom iso**), **Pivot**,
       **Measure** and **edges**;
     - upper: **section** (off/X/Y/Z, a slider, and ⇄ to flip; the cut faces turn amber),
-      **explode** (a slider; the explosion is hierarchical, by tree level) and
+      **explode** (a slider; the explosion is hierarchical, by tree level, and a part can say which way it
+      moves: see [Build guides](#build-guides-parts-list-and-explode-directions)) and
       **orient** (see below).
   - The card for the selected item offers Isolate, Hide, Zoom, **Send to slicer** and
     **Download STL**.
@@ -205,6 +208,28 @@ run `FreeCAD tools/make-examples.py` from the repo root for coloured parts, or
 ![Compare r1 → r2 as an overlay: the Stop block moved, the Knob was added](docs/screens/07-compare-overlay.png)
 
 URLs can be bookmarked: `#/m/<name>/2`, `#/m/<name>/1..2?side`, `#/m/<name>/1..2?overlay`.
+
+### Build guides: parts list and explode directions
+
+A FreeCAD file can tell the viewer what to list and how to come apart, so someone building
+the thing from the gallery sees what to buy or print and the order it goes together. Both
+are ordinary FreeCAD properties, added in the property editor (right-click → Add property)
+or from a script:
+
+| Property | Type | On | What the viewer does |
+| --- | --- | --- | --- |
+| `BOM` | `App::PropertyString` | a part, or a group bought as one | lists it under **Parts list**, counted with every other part whose `BOM` is the same text; a group with a `BOM` counts once and its insides aren't listed |
+| `ExplodeDirection` | `App::PropertyVector` | a part or a group | the explode moves it along this vector (the document's axes; the length is the move in mm at the full slider) instead of away from its parent's centre; `0,0,0` keeps it where it is |
+
+- Fasteners-workbench parts list themselves without a `BOM`, as their own label and
+  standard, e.g. `M3x12-Screw ISO7380-1`.
+- Parts with neither (a desk or a keyboard drawn for context) are left out of the list.
+- Without `ExplodeDirection` the explode is radial, as before. A screw needs one: radially
+  it flies off sideways from its group's centre instead of backing out of its hole.
+- Inside a group with an `ExplodeDirection`, its members still move radially from its centre unless they have their own.
+
+Example: `dvystrcil/cyd-media-remote` `cad/kbmount_fc.py` (`annotate_build()`) writes both
+for a keyboard-edge display mount.
 
 ### Mouse and keys
 

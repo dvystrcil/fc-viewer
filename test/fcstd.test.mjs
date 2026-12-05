@@ -165,3 +165,27 @@ ${data('Gone', label('Target missing'), pl(0, 0, 0), vis('true'), xlink('NoSuchO
     assert.deepEqual(link.matrix.slice(12, 15), [x, 0, 0]);   // link placement after undoing the target's own
   }
 });
+
+// ExplodeDirection (App::PropertyVector) and BOM (App::PropertyString) as FreeCAD 26.3 writes them, and a Fasteners
+// screw with no BOM: its parts-list entry comes from its own label (less FreeCAD's 001 suffix) and its Type enum.
+test('a node carries its ExplodeDirection and its BOM entry; a Fasteners part gets one from its own properties', () => {
+  const vec = (x, y, z) => `<Property name="ExplodeDirection" type="App::PropertyVector" group="Explode" status="2097153"><PropertyVector valueX="${x}" valueY="${y}" valueZ="${z}"/></Property>`;
+  const bom = (s) => `<Property name="BOM" type="App::PropertyString" group="Parts list"><String value="${s}"/></Property>`;
+  const fsType = `<Property name="Type" type="App::PropertyEnumeration"><Integer value="1" CustomEnum="true"/><CustomEnumList count="3"><Enum value="ISO4762"/><Enum value="ISO7380-1"/><Enum value="ISO4032"/></CustomEnumList></Property>`;
+  const doc = `<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="4"><Objects Count="4">
+${obj('App::DocumentObjectGroup', 'G')}${obj('Part::Feature', 'Leg')}${obj('Part::FeaturePython', 'Fastener')}${obj('Part::Feature', 'Desk')}
+</Objects><ObjectData Count="4">
+${data('G', label('Board fastening 1'), group('Fastener'), vec('0', '0', '-12.5'))}
+${data('Leg', label('Leg (printed)'), pl(0, 0, 0), shape('Leg.brp'), bom('Leg, printed (kbmount-leg.stl) &amp; co'))}
+${data('Fastener', label('M3x12-Screw007'), pl(0, 0, 0), shape('F.brp'), fsType)}
+${data('Desk', label('Desk'), pl(0, 0, 0), shape('D.brp'))}
+</ObjectData></Document>`;
+  const { roots } = buildFcstdTree(doc, null);
+  const by = Object.fromEntries(roots.map((r) => [r.label, r]));
+  assert.deepEqual(by['Board fastening 1'].explode, [0, 0, -12.5]);
+  assert.equal(by['Board fastening 1'].bom, null);
+  assert.equal(by['Leg (printed)'].bom, 'Leg, printed (kbmount-leg.stl) & co');
+  assert.equal(by['Leg (printed)'].explode, null);
+  assert.equal(by['Board fastening 1'].children[0].bom, 'M3x12-Screw ISO7380-1');
+  assert.equal(by['Desk'].bom, null);
+});
