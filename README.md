@@ -219,6 +219,7 @@ or from a script:
 | Property | Type | On | What the viewer does |
 | --- | --- | --- | --- |
 | `BOM` | `App::PropertyString` | a part, or a group bought as one | lists it under **Parts list**, counted with every other part whose `BOM` is the same text; a group with a `BOM` counts once and its insides aren't listed |
+| `License`, `LicenseURL` | `App::PropertyString` | a part or a group under other terms | listed under "Under their own terms" and shown on its card (see [Licence](#licence)) |
 | `ExplodeDirection` | `App::PropertyVector` | a part or a group | the explode moves it along this vector (the document's axes; the length is the move in mm at the full slider) instead of away from its parent's centre; `0,0,0` keeps it where it is |
 
 - Fasteners-workbench parts list themselves without a `BOM`, as their own label and
@@ -230,6 +231,22 @@ or from a script:
 
 Example: `dvystrcil/cyd-media-remote` `cad/kbmount_fc.py` (`annotate_build()`) writes both
 for a keyboard-edge display mount.
+
+### Licence
+
+A FreeCAD document has its own `License` and `LicenseURL` (File → Project information;
+FreeCAD fills in **All rights reserved** for a new document). The viewer shows them:
+
+- **In the bar**, next to the revision: the model's licence, linked to its text.
+- **On a part's card**: the licence that part is under (its own, an enclosing group's, or the
+  model's), so someone who downloads its STL from the gallery sees the terms.
+- **Under the parts list**, "Under their own terms": the parts whose `License` (an
+  `App::PropertyString` on the object, with an optional `LicenseURL`) differs from the
+  model's, such as a vendor's board model inside your assembly.
+
+An SPDX id (`CC-BY-NC-4.0`, `CC-BY-4.0`, `CC-BY-SA-4.0`, `GPL-3.0-or-later`, `MIT`, ...) is
+shown by name and links to its text when the file gives no URL; any other text is shown as
+written. In a bundle, each file's licence goes on that file's parts.
 
 ### Mouse and keys
 

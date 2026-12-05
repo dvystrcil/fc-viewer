@@ -1,7 +1,8 @@
 // Turn a revision file (.FCStd / .step / .iges / .brep / .stl) into one uniform model:
 //   { roots: [Node], parts: [Node] }
 //   Node = { id, label, kind: 'group'|'part', matrix (column-major or null), color,
-//            ownVisible, savedVisible, children, explode ([x,y,z] or null), bom (parts-list entry or null), meshes: [{positions, normals, index, faces, color}],
+//            ownVisible, savedVisible, children, explode ([x,y,z] or null), bom (parts-list entry or null),
+//            license ({text, url} or null; the model's own is { roots, parts, license }), meshes: [{positions, normals, index, faces, color}],
 //            (faces: occt's brep_faces as flat [first, last, ...] triangle ranges, or null for meshes)
 //            source: how to re-tessellate this part finer for export }
 import { unzipSync } from '/vendor/fflate/browser.js';
@@ -73,7 +74,7 @@ async function loadFcstd(bytes, onProgress) {
   let done = 0, total = 0;
   const convert = (n) => {
     const out = node(n.label, { matrix: n.matrix, color: n.color, ownVisible: n.ownVisible, savedVisible: n.savedVisible, type: n.type,
-      explode: n.explode ?? null, bom: n.bom ?? null });
+      explode: n.explode ?? null, bom: n.bom ?? null, license: n.license ?? null });
     if (n.kind === 'group') {
       out.children = n.children.map(convert);
       return out;
@@ -104,7 +105,7 @@ async function loadFcstd(bytes, onProgress) {
   const roots = tree.roots.map(convert);
   onProgress?.(done, total);
   await Promise.all(jobs);
-  return { roots, parts };
+  return { roots, parts, license: tree.license ?? null };
 }
 
 // --- STEP / IGES / BREP --------------------------------------------------------
@@ -161,14 +162,19 @@ async function loadBundle(bytes, onProgress) {
     const m = await loadModel(files[e.file], e.ext, (d, t) => { last = [d, t]; onProgress?.(before + d, before + t); });
     before += last[1];
     delete files[e.file];   // let the zip member go once it's read
+    // a bundle has no licence of its own: each file's goes on its top nodes (shown as those parts' licence)
+    const own = m.license ?? null;
     if (e.label) {
-      const g = node(e.label);
+      const g = node(e.label, { license: own });
       g.children = m.roots;
       roots.push(g);
-    } else roots.push(...m.roots);
+    } else {
+      for (const r of m.roots) if (!r.license) r.license = own;
+      roots.push(...m.roots);
+    }
     parts.push(...m.parts);
   }
-  return { roots, parts };
+  return { roots, parts, license: null };
 }
 
 export async function loadModel(bytes, ext, onProgress) {

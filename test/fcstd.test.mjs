@@ -189,3 +189,24 @@ ${data('Desk', label('Desk'), pl(0, 0, 0), shape('D.brp'))}
   assert.equal(by['Board fastening 1'].children[0].bom, 'M3x12-Screw ISO7380-1');
   assert.equal(by['Desk'].bom, null);
 });
+
+// The licence: FreeCAD's own document properties License / LicenseURL (every file has them; "All rights reserved" is
+// FreeCAD's default), and a License / LicenseURL string on an object whose licence differs (a vendor's model).
+test('the document licence and a part licence come from FreeCAD\'s License / LicenseURL', () => {
+  const str = (n, v) => `<Property name="${n}" type="App::PropertyString"><String value="${v}"/></Property>`;
+  const doc = `<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="4">
+<Properties Count="2">${str('License', 'CC-BY-NC-4.0')}${str('LicenseURL', 'https://creativecommons.org/licenses/by-nc/4.0/')}</Properties>
+<Objects Count="2">${obj('Part::Feature', 'Leg')}${obj('Part::Feature', 'Board')}</Objects><ObjectData Count="2">
+${data('Leg', label('Leg'), pl(0, 0, 0), shape('L.brp'))}
+${data('Board', label('Board'), pl(0, 0, 0), shape('B.brp'), str('License', 'LCDwiki ES3C28P 3D model: terms not stated'), str('LicenseURL', 'https://www.lcdwiki.com/res/ES3C28P/ES3C28P_3D.zip'))}
+</ObjectData></Document>`;
+  const t = buildFcstdTree(doc, null);
+  assert.deepEqual(t.license, { text: 'CC-BY-NC-4.0', url: 'https://creativecommons.org/licenses/by-nc/4.0/' });
+  const by = Object.fromEntries(t.roots.map((r) => [r.label, r]));
+  assert.equal(by.Leg.license, null);
+  assert.deepEqual(by.Board.license, { text: 'LCDwiki ES3C28P 3D model: terms not stated', url: 'https://www.lcdwiki.com/res/ES3C28P/ES3C28P_3D.zip' });
+});
+
+test('a file with no document properties has no licence', () => {
+  assert.equal(buildFcstdTree(DOC, null).license, null);
+});
