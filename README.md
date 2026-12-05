@@ -557,6 +557,19 @@ node tools/check-public.mjs http://127.0.0.1:8650 http://127.0.0.1:8651   # Shar
 
 CI (`.github/workflows/test.yaml`) runs `npm test` on every pull request and push to `main`.
 
+## Releasing
+
+A release is by hand (fc-viewer has no release workflow of its own). After the feature PRs are merged:
+
+1. **Version PR:** `package.json` and `package-lock.json` to the new version, nothing else (`fc-viewer X.Y.Z`; minor
+   for a feature, patch for a fix). Merge it.
+2. **Tag** the merge commit on main: `git tag -a vX.Y.Z -m "fc-viewer X.Y.Z: <what>" && git push origin vX.Y.Z`.
+3. **GitHub Release:** `gh release create vX.Y.Z --repo dvystrcil/fc-viewer --verify-tag --title vX.Y.Z --generate-notes --latest`.
+   Every version since v1.2.0 has one; the notes list the PRs.
+4. **Image:** run `fc-viewer-deploy`'s build (`gh workflow run build.yaml --repo dvystrcil/fc-viewer-deploy -f tag=vX.Y.Z`).
+   It builds `harbor.sirddail.net/ai/fc-viewer:X.Y.Z` and opens the bump PR (AUTO_DEPLOY is false).
+5. **Deploy:** merge the bump PR; check the pod runs `X.Y.Z` and both the viewer and the gallery serve the new code.
+
 ## Limits
 
 - No auth and no TLS. It is meant for a trusted LAN only. **Don't expose it to the internet**,
