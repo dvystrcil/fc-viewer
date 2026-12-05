@@ -12,6 +12,7 @@ import { orbitAbout } from './lib/controls.js';
 import { MeasureTool, topologyOf } from './lib/measuretool.js';
 import { faceInfo } from './lib/measure.js';
 import { partsList } from './lib/explode.js';
+import { describeLicence, partLicences } from './lib/licence.js';
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const h = (tag, attrs = {}, ...kids) => {
@@ -598,6 +599,7 @@ class ModelPage {
       this.selected = null;
       this.measure.clear();
     }
+    this.renderBar();   // again, now the model is loaded: its licence (from the file) goes in the bar
     this.renderTree();
     this.renderOverlays();
     this.scheduleThumbnail();
@@ -614,7 +616,8 @@ class ModelPage {
     $('#crumbs').replaceChildren(
       h('h1', {}, this.name),
       h('span', { class: 'meta', title: fmtDate(rec.created) },
-        this.compare ? `r${this.compare.a.rev} → r${this.compare.b.rev}` : `r${rec.rev} · ${rec.message || rec.filename} · ${ago(rec.created)}`));
+        this.compare ? `r${this.compare.a.rev} → r${this.compare.b.rev}` : `r${rec.rev} · ${rec.message || rec.filename} · ${ago(rec.created)}`),
+      this.compare ? null : this.licenceBadge(describeLicence(this.primary?.license), 'licence of this model (from the file)'));
     const right = $('#bar-right');
     if (this.compare) {
       const opts = (sel) => this.revs.map((x) => h('option', { value: x.rev, selected: x.rev === sel.rev }, `r${x.rev}  ${x.message || x.filename}`.slice(0, 48)));
@@ -782,14 +785,31 @@ class ModelPage {
     this.renderTreeBody(body);
   }
 
+  // a licence as a short link (licence.js): the model's in the bar, a part's on its card
+  licenceBadge(d, title) {
+    if (!d) return null;
+    const cls = 'lic' + (d.open === false ? ' restricted' : '');
+    return d.url ? h('a', { class: cls, href: d.url, target: '_blank', rel: 'noopener', title }, `Licence: ${d.name}`)
+      : h('span', { class: cls, title }, `Licence: ${d.name}`);
+  }
+
+  // a node's licence: its own or an enclosing group's, else its model's
+  licenceOf(n) {
+    for (let p = n; p; p = p.parent) if (p.license) return p.license;
+    return (this.modelOf(n) || this.primary)?.license ?? null;
+  }
+
   // the parts list: the file's BOM entries, counted (explode.js); nothing when the file has none
   renderPartsList(m) {
     const list = partsList(m.roots);
-    if (!list.length) return null;
+    const other = partLicences(m.roots, m.license);
+    if (!list.length && !other.length) return null;
     const total = list.reduce((s, r) => s + r.count, 0);
     return h('details', { class: 'bom', open: this.bomOpen ?? true, ontoggle: (e) => { this.bomOpen = e.target.open; } },
-      h('summary', {}, `Parts list · ${total} items`),
-      h('table', {}, ...list.map((r) => h('tr', {}, h('td', { class: 'q' }, `${r.count} ×`), h('td', {}, r.name)))));
+      h('summary', {}, list.length ? `Parts list · ${total} items` : 'Licences'),
+      list.length ? h('table', {}, ...list.map((r) => h('tr', {}, h('td', { class: 'q' }, `${r.count} ×`), h('td', {}, r.name)))) : null,
+      other.length ? h('div', { class: 'other-lic' }, 'Under their own terms:',
+        ...other.map((o) => h('div', {}, `${o.labels.join(', ')}: `, this.licenceBadge(describeLicence(o.licence), 'this part\'s own licence')))) : null);
   }
 
   renderTreeBody(body) {
@@ -911,6 +931,7 @@ class ModelPage {
         h('div', { class: 'k' }, n.children.length ? `group · ${leavesOf(n).length} parts` : 'part', st ? ` · ${st}` : '', model && this.compare ? ` · r${model.rev}` : ''),
         h('h3', {}, n.label),
         h('div', { class: 'path' }, path.join(' / ') || '—', ` · ${tris.toLocaleString()} triangles shown`),
+        this.licenceBadge(describeLicence(this.licenceOf(n)), 'the licence this part is under'),
         h('div', { class: 'acts' },
           h('button', { class: 'btn', onclick: () => this.isolate(n) }, 'Isolate'),
           h('button', { class: 'btn', onclick: () => this.toggleHidden(n) }, n.hidden ? 'Show' : 'Hide'),
