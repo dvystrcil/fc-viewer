@@ -256,6 +256,10 @@ An SPDX id (`CC-BY-NC-4.0`, `CC-BY-4.0`, `CC-BY-SA-4.0`, `GPL-3.0-or-later`, `MI
 shown by name and links to its text when the file gives no URL; any other text is shown as
 written. In a bundle, each file's licence goes on that file's parts.
 
+The document's `Comment` (File → Project information) is shown beside the licence: one line
+in the bar, the whole text on a click. That is where a remix credits the models it is based
+on, as BY and BY-SA licences ask; https://github.com/dvystrcil/3d-models writes it there.
+
 ### Mouse and keys
 
 | Input | Does |
@@ -609,9 +613,9 @@ committed to this repository. The server serves them from `node_modules/` as-is.
 |---|---|---|
 | three 0.187.0 | MIT | rendering |
 | occt-import-js 0.0.23 | LGPL-2.1 | STEP/IGES/BREP → triangles, in a Web Worker |
-| fflate 0.8.3 | MIT | unzipping `.FCStd` |
-| @fontsource/ibm-plex-mono 5.3.0 | OFL-1.1 | font, served locally |
-| @fontsource/ibm-plex-sans-condensed 5.3.0 | OFL-1.1 | font, served locally |
+| fflate 0.8.4 | MIT | unzipping `.FCStd` |
+| @fontsource/ibm-plex-mono 5.3.2 | OFL-1.1 | font, served locally |
+| @fontsource/ibm-plex-sans-condensed 5.3.1 | OFL-1.1 | font, served locally |
 | online-3d-viewer 0.18.0 | MIT | dev only, for the spike |
 | @simonwep/pickr 1.9.0, core-js 3.32.2, nanopop 2.3.0 | MIT | dev only, pulled in by online-3d-viewer |
 | playwright-core 1.65.2 | Apache-2.0 | dev only, for the headless browser scripts |

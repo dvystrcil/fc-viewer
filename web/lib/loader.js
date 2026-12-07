@@ -2,7 +2,7 @@
 //   { roots: [Node], parts: [Node] }
 //   Node = { id, label, kind: 'group'|'part', matrix (column-major or null), color,
 //            ownVisible, savedVisible, children, explode ([x,y,z] or null), bom (parts-list entry or null),
-//            license ({text, url} or null; the model's own is { roots, parts, license }), meshes: [{positions, normals, index, faces, color}],
+//            license ({text, url} or null; the model's own is { roots, parts, license, comment }), meshes: [{positions, normals, index, faces, color}],
 //            (faces: occt's brep_faces as flat [first, last, ...] triangle ranges, or null for meshes)
 //            source: how to re-tessellate this part finer for export }
 import { unzipSync } from '/vendor/fflate/browser.js';
@@ -105,7 +105,7 @@ async function loadFcstd(bytes, onProgress) {
   const roots = tree.roots.map(convert);
   onProgress?.(done, total);
   await Promise.all(jobs);
-  return { roots, parts, license: tree.license ?? null };
+  return { roots, parts, license: tree.license ?? null, comment: tree.comment ?? null };
 }
 
 // --- STEP / IGES / BREP --------------------------------------------------------

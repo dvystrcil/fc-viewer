@@ -210,3 +210,27 @@ ${data('Board', label('Board'), pl(0, 0, 0), shape('B.brp'), str('License', 'LCD
 test('a file with no document properties has no licence', () => {
   assert.equal(buildFcstdTree(DOC, null).license, null);
 });
+
+// A remix carries its credit in the document's Comment (3d-models tools/wrap_fcstd.py writes it), next to
+// License; the wrapped file is ungrouped Mesh::Features, one per printed part (fc-viewer#31).
+test('a remix\'s credit comes from the document Comment; ungrouped Mesh::Features are roots with their labels', () => {
+  const str = (n, v) => `<Property name="${n}" type="App::PropertyString"><String value="${v}"/></Property>`;
+  const mesh = (f) => `<Property name="Mesh" type="Mesh::PropertyMeshKernel"><Mesh file="${f}"/></Property>`;
+  const credit = 'Printables: Magnetic Poster Hangers. Remix of: Jude Magnetic Poster Corner/Edge Holder/Hanger (BY-NC-SA).';
+  const doc = `<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="4">
+<Properties Count="4">${str('Comment', credit)}${str('Label', 'magnetic-poster-hangers-6x3')}${str('License', 'CC-BY-NC-SA-4.0')}${str('LicenseURL', '')}</Properties>
+<Objects Count="2">${obj('Mesh::Feature', 'Mesh')}${obj('Mesh::Feature', 'Mesh001')}</Objects><ObjectData Count="2">
+${data('Mesh', label('corner-base'), pl(0, 0, 0), vis('true'), mesh('MeshKernel.bms'))}
+${data('Mesh001', label('corner-cap'), pl(0, 0, 0), vis('true'), mesh('MeshKernel1.bms'))}
+</ObjectData></Document>`;
+  const t = buildFcstdTree(doc, null);
+  assert.equal(t.comment, credit);
+  assert.deepEqual(t.roots.map((r) => [r.label, r.kind]), [['corner-base', 'mesh'], ['corner-cap', 'mesh']]);
+  assert.ok(t.roots.every((r) => r.bom === null && r.license === null)); // no parts list, no part licences
+});
+
+test('an empty or missing Comment is no comment', () => {
+  assert.equal(buildFcstdTree(DOC, null).comment, null);
+  const doc = `<Document SchemaVersion="4"><Properties Count="1"><Property name="Comment" type="App::PropertyString"><String value="  "/></Property></Properties><Objects Count="0"></Objects><ObjectData Count="0"></ObjectData></Document>`;
+  assert.equal(buildFcstdTree(doc, null).comment, null);
+});

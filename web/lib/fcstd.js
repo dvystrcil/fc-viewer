@@ -107,6 +107,12 @@ function licence(p) {
   return text ? { text: decodeStepName(text), url: find(p.LicenseURL, 'String')?.attrs.value || '' } : null;
 }
 
+// The document's Comment, or null: a remix's credit to its parents (3d-models writes it), shown beside the licence.
+function comment(p) {
+  const text = find(p.Comment, 'String')?.attrs.value?.trim();
+  return text ? decodeStepName(text) : null;
+}
+
 // The parts-list entry: the object's BOM string; for a Fasteners-workbench part without one, its own label (FreeCAD's
 // "007" uniqueness suffix dropped) and its standard, e.g. "M3x12-Screw ISO7380-1".
 function bomEntry(o) {
@@ -221,5 +227,6 @@ export function buildFcstdTree(docXml, guiXml, readFile = () => null) {
     const n = build(name, true, new Set());
     if (n) roots.push(n);
   }
-  return { roots, license: licence(props(doc)) };
+  const dp = props(doc);
+  return { roots, license: licence(dp), comment: comment(dp) };
 }

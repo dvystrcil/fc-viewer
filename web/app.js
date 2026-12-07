@@ -27,6 +27,9 @@ const h = (tag, attrs = {}, ...kids) => {
   for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) el.append(c instanceof Node ? c : String(c));
   return el;
 };
+// The DOM's own replaceChildren() writes a null child as the text "null": put optional children through this
+// instead, which drops null / undefined / false as h() does (fc-viewer#31; test/dom.test.mjs keeps it so).
+const fill = (el, ...kids) => el.replaceChildren(...kids.flat().filter((c) => c !== null && c !== undefined && c !== false));
 const ICON = {
   eye: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 8s2.6-4.5 7-4.5S15 8 15 8s-2.6 4.5-7 4.5S1 8 1 8z"/><circle cx="8" cy="8" r="2"/></svg>',
   eyeOff: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 8s2.6-4.5 7-4.5S15 8 15 8s-2.6 4.5-7 4.5S1 8 1 8z" opacity=".45"/><path d="M2 14L14 2"/></svg>',
@@ -134,7 +137,7 @@ function themeUrlDialog() {
       const r = await api('/api/themes/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
       if (!r.choose) { await loadServerThemes(); await useServerTheme(r.id); dlg.close(); toast(`Theme “${escapeHtml(r.name)}” imported (${r.type})`); return; }
       pending = { url, choose: r.choose };
-      list.replaceChildren(...r.choose.map((t) => h('label', { class: 'theme-pick' },
+      fill(list, ...r.choose.map((t) => h('label', { class: 'theme-pick' },
         h('input', { type: 'radio', name: 'theme-pick', value: t.index, checked: t.index === r.preselect }),
         ` ${t.label} `, h('span', { class: 'muted' }, t.uiTheme))));
       status.textContent = `${r.extension} has ${r.choose.length} themes. ` +
@@ -196,7 +199,7 @@ function renderThemeCtl() {
   !PUBLIC && choice.startsWith('srv:') && serverThemes.some((t) => 'srv:' + t.id === choice) ? h('option', { value: 'forget-srv' }, `Delete cached “${activeTheme().name}”`) : null);
   const toggle = h('button', { class: 'btn ghost theme-toggle', title: 'Light / dark', 'aria-label': 'toggle light or dark theme',
     onclick: () => setThemeChoice(activeTheme().type === 'dark' ? 'light' : 'dark') }, activeTheme().type === 'dark' ? '☀' : '☾');
-  el.replaceChildren(toggle, sel, file);
+  fill(el, toggle, sel, file);
 }
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
 window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (themeChoice() === 'auto') applyTheme(); else renderThemeCtl(); });
@@ -233,14 +236,14 @@ async function route() {
 // ---- home -------------------------------------------------------------------
 async function renderHome() {
   document.title = 'fc-viewer';
-  $('#crumbs').replaceChildren(h('h1', {}, 'Models'));
-  $('#bar-right').replaceChildren();
+  fill($('#crumbs'), h('h1', {}, 'Models'));
+  fill($('#bar-right'));
   const app = $('#app');
   const page = h('div', { class: 'home' },
     h('h2', {}, 'Models'),
     h('p', { class: 'lede' }, PUBLIC ? 'Open a model to inspect the assembly, or compare two of its revisions.'
       : 'Every push of a name is its next revision. Open one to inspect the assembly, or compare two revisions.'));
-  app.replaceChildren(page);
+  fill(app, page);
   let models = [];
   try { models = (await api('/api/models')).models; } catch (e) { page.append(h('p', { class: 'err' }, e.message)); }
   if (!models.length) page.append(h('p', { class: 'empty' }, PUBLIC ? 'Nothing is shared here yet.' : 'No models yet. Push one below or with curl.'));
@@ -326,7 +329,7 @@ class ModelPage {
     this.side = h('aside', { class: 'side' });
     this.stage = h('section', { class: 'stage' });
     this.root.append(this.side, this.stage);
-    $('#app').replaceChildren(this.root);
+    fill($('#app'), this.root);
     this.viewer = new Viewer3D(this.stage);
     this.viewer.onPick = (node, slot, e, best) => this.pick(node, slot, e, best);
     this.viewer.onClick = (e, best) => this.toolClick(e, best);
@@ -414,7 +417,7 @@ class ModelPage {
       els.push(h('div', { class: 'mlabel', style: `transform:translate(${x}px,${y}px)` }, h('b', {}, `${i + 1}`), ' ', t.main));
     });
     if (this.measure.pending) els.push(dot(this.measure.pending.point, this.measure.pending.slotIndex, 'pending'));
-    this.labels.replaceChildren(...els.filter(Boolean));
+    fill(this.labels, ...els);
     this.drawNav();
   }
 
@@ -552,7 +555,7 @@ class ModelPage {
       this.orientation = validOrientation(q) ? q : IDENTITY;
       this.viewer.orientation = this.orientation.slice();
     } catch (e) {
-      $('#app').replaceChildren(h('p', { class: 'err' }, `${this.name}: ${e.message}`));
+      fill($('#app'), h('p', { class: 'err' }, `${this.name}: ${e.message}`));
       return;
     }
     const recOf = (rev) => (rev === 'latest' ? this.revs[this.revs.length - 1] : this.revs.find((x) => x.rev === +rev));
@@ -613,18 +616,19 @@ class ModelPage {
   renderBar() {
     document.title = `${this.name} · fc-viewer`;
     const rec = this.rec;
-    $('#crumbs').replaceChildren(
+    fill($('#crumbs'),
       h('h1', {}, this.name),
       h('span', { class: 'meta', title: fmtDate(rec.created) },
         this.compare ? `r${this.compare.a.rev} → r${this.compare.b.rev}` : `r${rec.rev} · ${rec.message || rec.filename} · ${ago(rec.created)}`),
-      this.compare ? null : this.licenceBadge(describeLicence(this.primary?.license), 'licence of this model (from the file)'));
+      this.compare ? null : this.licenceBadge(describeLicence(this.primary?.license), 'licence of this model (from the file)'),
+      this.compare ? null : this.commentNote(this.primary?.comment));
     const right = $('#bar-right');
     if (this.compare) {
       const opts = (sel) => this.revs.map((x) => h('option', { value: x.rev, selected: x.rev === sel.rev }, `r${x.rev}  ${x.message || x.filename}`.slice(0, 48)));
       const sa = h('select', { title: 'older (A)', onchange: () => go(`${modelHash(this.name, `${sa.value}..${sb.value}`)}?${this.compare.mode}`) }, opts(this.compare.a));
       const sb = h('select', { title: 'newer (B)', onchange: () => go(`${modelHash(this.name, `${sa.value}..${sb.value}`)}?${this.compare.mode}`) }, opts(this.compare.b));
       const mode = (m) => h('button', { class: this.compare.mode === m ? 'on' : '', onclick: () => go(`${modelHash(this.name, `${this.compare.a.rev}..${this.compare.b.rev}`)}?${m}`) }, m === 'side' ? 'Side by side' : 'Overlay');
-      right.replaceChildren(
+      fill(right,
         h('div', { class: 'cmp-pick' }, h('span', { class: 'tag' }, 'A'), sa, h('span', {}, '→'), h('span', { class: 'tag' }, 'B'), sb),
         h('div', { class: 'seg' }, mode('side'), mode('overlay')),
         h('button', { class: 'btn', onclick: () => go(modelHash(this.name, this.compare.b.rev)) }, 'Done'));
@@ -637,7 +641,7 @@ class ModelPage {
       const share = PUBLIC ? null : h('button', { class: 'btn' + (rec.public ? ' pub on' : ''),
         title: rec.public ? `r${rec.rev} is shared by the public server: click to make it private` : `share r${rec.rev} on the public server (server.py --public)`,
         onclick: () => this.togglePublic(rec) }, rec.public ? 'Public' : 'Share');
-      right.replaceChildren(...[revs, share,
+      fill(right, ...[revs, share,
         h('button', { class: 'btn', disabled: !prev, title: prev ? `compare r${Math.min(prev.rev, rec.rev)} with r${Math.max(prev.rev, rec.rev)}` : 'only one revision',
           onclick: () => go(`${modelHash(this.name, `${Math.min(prev.rev, rec.rev)}..${Math.max(prev.rev, rec.rev)}`)}?side`) }, 'Compare')].filter(Boolean));
     }
@@ -773,7 +777,7 @@ class ModelPage {
       oninput: (e) => { this.filter = e.target.value; this.renderTreeBody(body); } });
     const body = h('div', { class: 'tree' });
     const allShown = m.showAll;
-    this.side.replaceChildren(
+    fill(this.side,
       h('div', { class: 'side-head' }, search),
       h('div', { class: 'side-tools' },
         h('span', { class: 'count' }, `${m.parts.length} parts`),
@@ -789,8 +793,17 @@ class ModelPage {
   licenceBadge(d, title) {
     if (!d) return null;
     const cls = 'lic' + (d.open === false ? ' restricted' : '');
-    return d.url ? h('a', { class: cls, href: d.url, target: '_blank', rel: 'noopener', title }, `Licence: ${d.name}`)
-      : h('span', { class: cls, title }, `Licence: ${d.name}`);
+    const tip = `${d.name}: ${title}`; // the bar cuts a long name short
+    return d.url ? h('a', { class: cls, href: d.url, target: '_blank', rel: 'noopener', title: tip }, `Licence: ${d.name}`)
+      : h('span', { class: cls, title: tip }, `Licence: ${d.name}`);
+  }
+
+  // the document's Comment (a remix's credit to its parents): one line in the bar, the whole text on click
+  commentNote(text) {
+    if (!text) return null;
+    return h('details', { class: 'doc-note' },
+      h('summary', { title: `${text}\n(the file's Comment: click to keep it open)` }, h('span', { class: 'i' }, 'i'), h('span', { class: 't' }, text)),
+      h('div', { class: 'pop' }, text));
   }
 
   // a node's licence: its own or an enclosing group's, else its model's
@@ -859,7 +872,7 @@ class ModelPage {
           h('span', { class: 'dot', style: 'background:var(--removed)' }), h('span', { class: 'lbl' }, n.label)));
       }
     }
-    body.replaceChildren(...rows);
+    fill(body, ...rows);
   }
 
   // ---- overlays: toolbar, selection card, banners, legend ---------------------------------
@@ -940,7 +953,7 @@ class ModelPage {
           h('button', { class: 'btn', onclick: () => this.sendToSlicer(n, false) }, 'Download STL')),
         h('div', { class: 'note' }, 'Exports re-tessellate at 0.01 mm / 0.1 rad, in the part\'s own frame.')));
     }
-    this.overlays.replaceChildren(...els);
+    fill(this.overlays, ...els);
   }
 
   measurePanel() {
