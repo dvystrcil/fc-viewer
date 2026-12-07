@@ -123,6 +123,14 @@ main { position: fixed; inset: var(--bar) 0 0 0; }
 .bom .other-lic { margin-top: 6px; font-size: 12px; color: var(--ink-2); }
 .lic { font: 12px var(--mono); color: var(--ink-2); margin-left: 10px; white-space: nowrap; }
 a.lic { text-decoration: underline dotted; }
+.crumbs .lic { min-width: 12ch; overflow: hidden; text-overflow: ellipsis; }
+.doc-note { position: relative; flex: 0 1 36ch; min-width: 18ch; margin-left: 10px; font: 12px var(--mono); color: var(--ink-2); }
+.doc-note summary { display: flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; }
+.doc-note summary::-webkit-details-marker { display: none; }
+.doc-note .i { flex: none; width: 14px; height: 14px; border: 1px solid currentColor; border-radius: 50%; font-size: 10px; line-height: 12px; text-align: center; font-style: italic; }
+.doc-note .t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.doc-note .pop { position: absolute; top: calc(100% + 8px); left: 0; z-index: 20; width: min(480px, 80vw); padding: 10px 12px;
+  background: var(--card); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 4px 14px var(--shadow); white-space: normal; line-height: 1.5; user-select: text; }
 .card .lic, .other-lic .lic { display: block; margin: 2px 0 0; white-space: normal; }
 .row-t { display: flex; align-items: center; height: 27px; padding-right: 6px; cursor: pointer; position: relative; font-size: 14px; }
 .row-t:hover { background: var(--hover); }
