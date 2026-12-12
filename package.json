@@ -17,6 +17,6 @@
   },
   "devDependencies": {
     "online-3d-viewer": "0.18.0",
-    "playwright-core": "1.65.2"
+    "playwright-core": "1.66.0"
   }
 }
