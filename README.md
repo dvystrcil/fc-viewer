@@ -608,17 +608,20 @@ in `examples/` and the screenshots in `docs/screens/`, which were made for this 
 
 Its dependencies are installed from npm with `npm ci --ignore-scripts` and are **not**
 committed to this repository. The server serves them from `node_modules/` as-is.
+Their versions are pinned in `package.json` and `package-lock.json`, not repeated here.
+`test/test_packaging.py` checks each licence below against the one the installed
+package declares, so a version bump needs no edit here unless the licence changes.
 
 | Package | Licence | Use |
 |---|---|---|
-| three 0.187.0 | MIT | rendering |
-| occt-import-js 0.0.23 | LGPL-2.1 | STEP/IGES/BREP → triangles, in a Web Worker |
-| fflate 0.8.4 | MIT | unzipping `.FCStd` |
-| @fontsource/ibm-plex-mono 5.3.2 | OFL-1.1 | font, served locally |
-| @fontsource/ibm-plex-sans-condensed 5.3.1 | OFL-1.1 | font, served locally |
-| online-3d-viewer 0.18.0 | MIT | dev only, for the spike |
-| @simonwep/pickr 1.9.0, core-js 3.32.2, nanopop 2.3.0 | MIT | dev only, pulled in by online-3d-viewer |
-| playwright-core 1.65.2 | Apache-2.0 | dev only, for the headless browser scripts |
+| three | MIT | rendering |
+| occt-import-js | LGPL-2.1 | STEP/IGES/BREP → triangles, in a Web Worker |
+| fflate | MIT | unzipping `.FCStd` |
+| @fontsource/ibm-plex-mono | OFL-1.1 | font, served locally |
+| @fontsource/ibm-plex-sans-condensed | OFL-1.1 | font, served locally |
+| online-3d-viewer | MIT | dev only, for the spike |
+| @simonwep/pickr, core-js, nanopop | MIT | dev only, pulled in by online-3d-viewer |
+| playwright-core | Apache-2.0 | dev only, for the headless browser scripts |
 
 The octocat in the top bar (the link to this repo) is the one from
 [github-corners](https://github.com/tholman/github-corners) by Tim Holman, MIT, turned
