@@ -84,6 +84,7 @@ Settings are environment variables:
 | `FC_VIEWER_DATA` | `/data` | the store, thumbnails, imported themes and slicer exports |
 | `FC_VIEWER_PUBLIC_URL` | unset | the URL browsers use, e.g. `https://cad.example` |
 | `FC_VIEWER_MODE` | `private` | `public`: the read-only public mode (see [Sharing revisions publicly](#sharing-revisions-publicly-read-only-mode)) |
+| `FC_VIEWER_CONVERTER_URL` | unset | an [fc-convert](https://github.com/dvystrcil/fc-convert) service, e.g. `http://fc-convert:8645`: turns on [Make solid](#make-solid-stl-to-freecad-and-step) (`--converter-url`) |
 
 Set `FC_VIEWER_PUBLIC_URL` when a reverse proxy sits in front (TLS, another host name or
 port). **Send to slicer** builds its download link from it; unset, the link is
@@ -467,6 +468,40 @@ Details:
   need OCCT or FreeCAD.
 - Exports are kept for an hour under `data/exports/<random token>/`, then removed.
 
+## Make solid (STL to FreeCAD and STEP)
+
+An STL is only triangles: no solid, no faces to pick, no units. **Make solid** turns an STL
+revision into a checked solid, as a FreeCAD file (`.FCStd`) and a STEP file. It is there
+only when the converter setting is set (see the settings table above), and never in the
+public mode.
+
+1. Open an STL revision.
+2. Click **Make solid** in the top bar.
+3. Optional: tick **Try to repair the mesh**, or set the STL's units (metres or inches).
+4. Click **Make solid**. The result shows its solids, faces, volume and size.
+5. Click **Download FreeCAD** or **Download STEP**.
+
+The conversion runs in [fc-convert](https://github.com/dvystrcil/fc-convert), a separate
+FreeCAD service (GPL-3.0-or-later), which fc-viewer calls over HTTP. It refuses a mesh
+that is not closed, manifold and free of self-crossings, and the reason shows in the
+popover, for example "crosses itself (712 crossings)". A refused mesh can be tried
+again, for example with repair ticked. A solid is made once per revision and kept beside it
+as `data/store/<name>/<rev>.solid/` (the two files and `report.json`).
+
+- Flat sides become single faces. Curved sides stay faceted: it doesn't rebuild real
+  cylinders.
+- Units are read as millimetres. A part under 1 mm across is refused as "probably metres"
+  until you pick the units.
+- fc-convert takes up to 50,000 triangles and 300 s, one conversion at a time. A curved part
+  of 40,000 triangles takes about 160 s.
+
+API: `POST /api/models/<name>/<rev>/solid?repair=0|1&scale=F` makes it (201, or 422 with
+the reason), `GET /api/models/<name>/<rev>/solid` returns the result and its file links, and
+`GET /api/models/<name>/<rev>/solid/<file>` downloads one.
+
+With Docker Compose, build fc-convert's image from its repo, then start both:
+`docker compose --profile converter up -d` (see `compose.yaml`).
+
 ## How it reads the files
 
 It is built on **three.js + occt-import-js directly**. An early spike tried the stock
@@ -537,11 +572,19 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
   imported themes offered read-only, no exports, and a start on a read-only store.
 - `test/test_bundle.py`: pushing a bundle, and the ones the server refuses (not a zip, no
   model file, a zip or a folder inside, a bad `bundle.json`).
+- `test/test_solid.py`: Make solid against a stub fc-convert: off when unset, a solid stored
+  beside its revision and made once, a refusal stored and shown then retried with repair,
+  `scale` passed on, a non-STL `400`, a busy or broken converter `503`/`502` with nothing
+  stored, a zip with a stray file refused, and the public mode never converting.
 - `test/test_packaging.py`: the licence table against `package.json`, and `compose.yaml`.
 - `test/test_dockerfile.py`: the image's contract, read from the `Dockerfile`: bases pinned
   by digest, `npm ci --ignore-scripts`, a numeric non-root user, `/data`, the health check.
 - `test/test_themeimport.py`: theme import from URL, with the network mocked (redirects,
   size caps, forged zip headers, include loops, `../` escapes).
+- `tools/check-solid.mjs` + `tools/check_solid_fc.py`: Make solid end to end in a headless
+  browser against a running fc-viewer and fc-convert (upload, convert, download both files,
+  a refused mesh retried with repair), then each download opened in FreeCAD as one valid
+  solid. Not in `npm test`: it needs both services.
 
 The browser scripts in `tools/` drive the real UI in headless Chromium through
 `playwright-core`, against the example models. They need the server running with the
@@ -600,6 +643,8 @@ A release is by hand (fc-viewer has no release workflow of its own). After the f
   placement in).
 - Very large files (100 MB+) are untested. Load time is dominated by OCCT.
 - Revisions can't be deleted or renamed from the UI. Remove `data/store/<name>/` by hand.
+- Make solid: up to 50,000 triangles, and curved sides stay faceted (see
+  [Make solid](#make-solid-stl-to-freecad-and-step)).
 
 ## Licence
 

@@ -56,6 +56,8 @@ function toast(msg, ms = 4500) {
 // the server's mode: "public" (server.py --public) serves chosen revisions read-only, so the UI
 // leaves out everything that writes: pushing, orientation, thumbnails, theme import, Send to slicer
 let PUBLIC = false;
+// the LAN server has an fc-convert service (FC_VIEWER_CONVERTER_URL): an STL revision can be made into a solid (#44)
+let CONVERTER = false;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -641,7 +643,7 @@ class ModelPage {
       const share = PUBLIC ? null : h('button', { class: 'btn' + (rec.public ? ' pub on' : ''),
         title: rec.public ? `r${rec.rev} is shared by the public server: click to make it private` : `share r${rec.rev} on the public server (server.py --public)`,
         onclick: () => this.togglePublic(rec) }, rec.public ? 'Public' : 'Share');
-      fill(right, ...[revs, share,
+      fill(right, ...[revs, this.solidControl(rec), share,
         h('button', { class: 'btn', disabled: !prev, title: prev ? `compare r${Math.min(prev.rev, rec.rev)} with r${Math.max(prev.rev, rec.rev)}` : 'only one revision',
           onclick: () => go(`${modelHash(this.name, `${Math.min(prev.rev, rec.rev)}..${Math.max(prev.rev, rec.rev)}`)}?side`) }, 'Compare')].filter(Boolean));
     }
@@ -796,6 +798,66 @@ class ModelPage {
     const tip = `${d.name}: ${title}`; // the bar cuts a long name short
     return d.url ? h('a', { class: cls, href: d.url, target: '_blank', rel: 'noopener', title: tip }, `Licence: ${d.name}`)
       : h('span', { class: cls, title: tip }, `Licence: ${d.name}`);
+  }
+
+  // ---- solid from an STL (#44): fc-convert makes a checked .FCStd + .step; refusals show their reason ----------
+  solidControl(rec) {
+    if (!CONVERTER || rec.ext !== 'stl') return null;
+    const label = { ok: 'Solid ✓', refused: 'Solid ✗' }[rec.solid] || 'Make solid';
+    const pop = h('div', { class: 'pop' });
+    const box = h('details', { class: 'solid-ctl', open: this.solidOpen === rec.rev,
+      ontoggle: (e) => { this.solidOpen = e.target.open ? rec.rev : null; if (e.target.open) this.renderSolid(rec, pop); } },
+    h('summary', { class: 'btn' + (rec.solid === 'ok' ? ' on' : ''), title: 'make this STL into a FreeCAD solid and a STEP file' }, label), pop);
+    return box;   // a details created open fires its own toggle, which renders the pop
+  }
+
+  async renderSolid(rec, pop) {
+    const base = `/api/models/${encodeURIComponent(this.name)}/${rec.rev}/solid`;
+    this.solids ??= new Map();   // rev -> the stored result, fetched once per page
+    const key = `${this.name}/${rec.rev}`;
+    let s = this.solids.get(key);
+    if (!s && rec.solid) {
+      fill(pop, h('p', {}, 'Loading…'));
+      try { s = await api(base); this.solids.set(key, s); } catch { s = null; }
+    }
+    const fmt = (n) => (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2));
+    if (s?.ok) {
+      const dl = (ext, text) => {
+        const f = s.files.find((x) => x.name.toLowerCase().endsWith(ext));
+        return f ? h('a', { class: 'btn', href: f.url, download: f.name }, text) : null;
+      };
+      fill(pop,
+        h('p', {}, `${s.solids} solid · ${s.faces} faces · ${fmt(s.volume_mm3 / 1000)} cm³`,
+          s.size_mm ? ` · ${s.size_mm.map(fmt).join(' × ')} mm` : ''),
+        h('div', { class: 'row' }, dl('.fcstd', 'Download FreeCAD'), dl('.step', 'Download STEP')),
+        h('p', { class: 'note' }, 'Flat sides are merged into single faces; curved sides stay faceted. Units are read as mm.'));
+      return;
+    }
+    const repair = h('input', { type: 'checkbox', checked: !!s?.options?.repair || s?.reason?.includes('repair=1') });
+    const units = h('select', {},
+      h('option', { value: '' }, 'mm'), h('option', { value: '1000' }, 'metres (× 1000)'), h('option', { value: '25.4' }, 'inches (× 25.4)'));
+    if (s?.reason?.includes('metres')) units.value = '1000';
+    const go_ = h('button', { class: 'btn primary', onclick: async () => {
+      go_.disabled = true; go_.textContent = 'Converting…';
+      const q = new URLSearchParams({ repair: repair.checked ? '1' : '0' });
+      if (units.value) q.set('scale', units.value);
+      const r = await fetch(`${base}?${q}`, { method: 'POST' });
+      const j = await r.json().catch(() => ({}));
+      if (r.status === 201 || r.status === 200 || r.status === 422) {
+        rec.solid = j.ok ? 'ok' : 'refused';
+        this.solids.set(key, j);
+        this.renderBar();   // the button's label changes; the pop stays open and shows the result
+      } else {
+        go_.disabled = false; go_.textContent = 'Make solid';
+        toast(escapeHtml(`Make solid: ${j.error || `HTTP ${r.status}`}`));
+      }
+    } }, 'Make solid');
+    fill(pop,
+      s && !s.ok ? h('p', { class: 'refused' }, h('b', {}, 'Refused: '), s.reason || 'the converter refused this mesh') : null,
+      h('p', {}, 'FreeCAD checks the mesh (closed, manifold, not crossing itself) and writes a .FCStd and a .step.'),
+      h('label', { class: 'row' }, repair, ' Try to repair the mesh (small holes, duplicates)'),
+      h('label', { class: 'row' }, 'Units in the STL: ', units),
+      h('div', { class: 'row' }, go_));
   }
 
   // the document's Comment (a remix's credit to its parents): one line in the bar, the whole text on click
@@ -1082,7 +1144,11 @@ function mergeTransformed(list) {
 
 // start (after every class above is defined)
 (async () => {
-  try { PUBLIC = (await api('/api/config')).mode === 'public'; } catch { /* an older server: private */ }
+  try {
+    const cfg = await api('/api/config');
+    PUBLIC = cfg.mode === 'public';
+    CONVERTER = !!cfg.converter && !PUBLIC;
+  } catch { /* an older server: private, no converter */ }
   document.body.classList.toggle('public', PUBLIC);
   applyTheme();
   loadServerThemes();   // the public server offers the LAN's imported themes, read-only

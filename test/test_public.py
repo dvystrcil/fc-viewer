@@ -96,7 +96,7 @@ class Flags(Base):
         self.assertEqual(self.lan.json("GET", "/api/models/bracket/meta")[1], {})
 
     def test_mode_is_private_on_the_lan_server(self):
-        self.assertEqual(self.lan.json("GET", "/api/config")[1], {"mode": "private"})
+        self.assertEqual(self.lan.json("GET", "/api/config")[1], {"mode": "private", "converter": False})
 
 
 class PublicMode(Base):
@@ -121,7 +121,7 @@ class PublicMode(Base):
             self.assertEqual((st, body), (304, b""), path)
 
     def test_mode_is_public(self):
-        self.assertEqual(self.pub.json("GET", "/api/config")[1], {"mode": "public"})
+        self.assertEqual(self.pub.json("GET", "/api/config")[1], {"mode": "public", "converter": False})
 
     def test_lists_only_names_with_public_revisions_and_counts_only_those(self):
         models = self.pub.json("GET", "/api/models")[1]["models"]

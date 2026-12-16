@@ -24,7 +24,23 @@ services:
       # FC_VIEWER_PUBLIC_URL: https://cad.example
       # Start with an empty store instead of the two example models.
       # FC_VIEWER_SEED_EXAMPLES: "0"
+      # Make solid (STL -> .FCStd + .step): uncomment, and start with --profile converter.
+      # FC_VIEWER_CONVERTER_URL: http://fc-convert:8645
       {}
+
+  # The converter behind Make solid: FreeCAD, about 3.4 GB, so it only starts with
+  #   docker compose --profile converter up -d
+  # Build its image first from https://github.com/dvystrcil/fc-convert:
+  #   bin/fetch-platform.sh && docker build -t fc-convert:local .
+  # No port is published: only fc-viewer talks to it.
+  fc-convert:
+    profiles: [converter]
+    image: ${FC_CONVERT_IMAGE:-fc-convert:local}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    mem_limit: 2g
 
 volumes:
   fc-viewer-data:
