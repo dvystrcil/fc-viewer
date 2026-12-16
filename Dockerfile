@@ -19,6 +19,8 @@
 #                         public, no writes (mount /data read-only for it).
 #   FC_VIEWER_SEED_EXAMPLES=0  skip copying the two example models into an
 #                         empty store on first start.
+#   FC_VIEWER_CONVERTER_URL  an fc-convert service (e.g. http://fc-convert:8645):
+#                         turns on Make solid for STL revisions (#44).
 #
 # The root filesystem can be read-only: nothing writes outside /data
 # (PYTHONDONTWRITEBYTECODE keeps Python from writing .pyc files).

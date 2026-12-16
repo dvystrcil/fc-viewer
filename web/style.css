@@ -131,6 +131,16 @@ a.lic { text-decoration: underline dotted; }
 .doc-note .t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .doc-note .pop { position: absolute; top: calc(100% + 8px); left: 0; z-index: 20; width: min(480px, 80vw); padding: 10px 12px;
   background: var(--card); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 4px 14px var(--shadow); white-space: normal; line-height: 1.5; user-select: text; }
+.solid-ctl { position: relative; }
+.solid-ctl summary { list-style: none; }
+.solid-ctl summary::-webkit-details-marker { display: none; }
+.solid-ctl summary.on { border-color: var(--added); }
+.solid-ctl .pop { position: absolute; top: calc(100% + 8px); right: 0; z-index: 20; width: min(380px, 80vw); padding: 10px 12px;
+  background: var(--card); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 4px 14px var(--shadow); line-height: 1.5; font-size: 13px; }
+.solid-ctl .pop p { margin: 0 0 8px; }
+.solid-ctl .pop .row { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.solid-ctl .pop .note { color: var(--ink-2); font-size: 12px; }
+.solid-ctl .pop .refused { color: var(--removed); }
 .card .lic, .other-lic .lic { display: block; margin: 2px 0 0; white-space: normal; }
 .row-t { display: flex; align-items: center; height: 27px; padding-right: 6px; cursor: pointer; position: relative; font-size: 14px; }
 .row-t:hover { background: var(--hover); }

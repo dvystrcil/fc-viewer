@@ -37,7 +37,7 @@ API
                                            {"public": [rev, ...]} (the revisions --public serves)
   PUT  /api/models/<name>/meta           set the keys a JSON patch names; null clears a key. Kept in meta.json,
                                            never in the files.
-  GET  /api/config                       {"mode": "private"} or {"mode": "public"} (--public)
+  GET  /api/config                       {"mode": "private" | "public" (--public), "converter": true | false}
   POST /api/themes/import                {"url": vscodethemes / Marketplace / Open VSX URL or pub.ext, "theme"?: n}:
                                            fetch the extension's .vsix (see themeimport.py), and either list its
                                            themes to choose from or cache the chosen one in <data>/themes/
@@ -45,6 +45,16 @@ API
   POST /api/exports?filename=<part>.stl  park a mesh for the slicer for an hour; returns {"url": ...}
   GET  /export/<token>/<filename>        serve it (what OrcaSlicer downloads)
   GET  /healthz                          {"ok": true}: the process answers and the store is readable
+
+Solids (issue #44), only when FC_VIEWER_CONVERTER_URL names an fc-convert service, and never in the public mode:
+  POST /api/models/<name>/<rev>/solid?repair=0|1&scale=F   send an STL revision to fc-convert and keep what comes
+                                           back beside it as <data>/store/<name>/<rev>.solid/ (.FCStd, .step,
+                                           report.json). 201 a solid, 422 refused (the reason is kept and shown;
+                                           a later POST, e.g. with repair=1, tries again), 200 already made (a
+                                           solid is made once), 400 not an STL, 502/503 the converter failed/busy.
+  GET  /api/models/<name>/<rev>/solid    the stored result: {"ok", "reason", "faces", "volume_mm3", "files": [...]}
+  GET  /api/models/<name>/<rev>/solid/<file>   download one of its files
+  /api/config then says "converter": true; a revision in GET /api/models/<name> carries "solid": "ok" | "refused".
 """
 import argparse
 import email.parser
@@ -60,7 +70,9 @@ import shutil
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -125,6 +137,9 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}$")
 MAX_UPLOAD = 1 << 30  # 1 GiB
 MAX_THUMB = 512 << 10  # a 256 px PNG is ~20-80 KiB
 MAX_META = 64 << 10
+MAX_SOLID = 256 << 20  # the largest file accepted back from the converter
+CONVERT_TIMEOUT = 420  # seconds to wait for fc-convert (its own limit is 300 s, plus margin)
+SOLID_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(FCStd|step)$")
 PUBLIC_MAX_AGE = 600  # seconds a cache may keep a public revision file: the most an unpublish waits
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 EXPORT_TTL = 3600
@@ -341,6 +356,45 @@ class Store:
         _atomic_write(self._thumb_file(name, rec["rev"]), data)
         return rec
 
+    # -- solids made from STL revisions (#44) -------------------------------------
+    def _solid_dir(self, name, rev):
+        return os.path.join(self._dir(name), f"{int(rev)}.solid")
+
+    def solid(self, name, rev):
+        """the stored conversion of a revision: its report (ok, reason, files, ...), or None"""
+        rec = self.record(name, rev)
+        if not rec:
+            return None
+        p = os.path.join(self._solid_dir(name, rec["rev"]), "report.json")
+        if not os.path.isfile(p):
+            return None
+        with open(p) as f:
+            return json.load(f)
+
+    def solid_file(self, name, rev, fn):
+        rep = self.solid(name, rev)
+        if not rep or not rep.get("ok") or fn not in (rep.get("files") or []):
+            return None
+        return os.path.join(self._solid_dir(name, rev), fn)
+
+    def set_solid(self, name, rev, report, files):
+        """keep a conversion: report.json + {filename: bytes}, built in a temp directory and renamed into place,
+        so a reader never sees half of one. Only a refusal is ever replaced (the caller checks)."""
+        d = self._solid_dir(name, rev)
+        tmp = tempfile.mkdtemp(prefix=".solid-", dir=self._dir(name))
+        try:
+            for fn, data in files.items():
+                with open(os.path.join(tmp, fn), "wb") as f:
+                    f.write(data)
+            with open(os.path.join(tmp, "report.json"), "w") as f:
+                json.dump(report, f, indent=1)
+            if os.path.isdir(d):
+                shutil.rmtree(d)
+            os.rename(tmp, d)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+
     # -- per-name metadata -------------------------------------------------------
     def meta(self, name):
         p = os.path.join(self._dir(name), "meta.json")
@@ -422,6 +476,59 @@ def public_url_from(env):
     if u.scheme not in ("http", "https") or not u.netloc or u.query or u.fragment or u.path.strip("/"):
         raise SystemExit(f"FC_VIEWER_PUBLIC_URL must be http(s)://host[:port], got {url!r}")
     return url.rstrip("/")
+
+
+def converter_url_from(env):
+    """FC_VIEWER_CONVERTER_URL (the fc-convert service) without its trailing slash, None when unset"""
+    url = (env.get("FC_VIEWER_CONVERTER_URL") or "").strip()
+    if not url:
+        return None
+    if not re.match(r"^https?://[^/\s]+(/[^\s]*)?$", url):
+        raise SystemExit(f"FC_VIEWER_CONVERTER_URL must be http(s)://host[:port], got {url!r}")
+    return url.rstrip("/")
+
+
+class ConverterError(Exception):
+    """fc-convert could not be reached, or answered something that is not a conversion"""
+
+
+def convert_stl(url, data, stem, repair, scale, timeout=CONVERT_TIMEOUT):
+    """POST an STL to fc-convert; -> (status, report, {filename: bytes}). 200 brings the files; 422 (refused), 503
+    (busy) and the rest bring only a report. Raises ConverterError when there is no usable answer."""
+    q = {"name": stem, "repair": repair}
+    if scale:
+        q["scale"] = scale
+    req = urllib.request.Request(f"{url}/convert?{urllib.parse.urlencode(q)}", data=data, method="POST",
+                                 headers={"Content-Type": "application/octet-stream"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status, body = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        with e:
+            status, body = e.code, e.read()
+    except (OSError, ValueError) as e:  # refused, unreachable, timed out
+        raise ConverterError(f"the converter did not answer ({e})")
+    if status != 200:
+        try:
+            report = json.loads(body)
+        except ValueError:
+            raise ConverterError(f"the converter answered {status}")
+        return status, report if isinstance(report, dict) else {}, {}
+    files, report = {}, None
+    try:
+        with zipfile.ZipFile(io.BytesIO(body)) as z:
+            for info in z.infolist():
+                if info.filename == "report.json":
+                    report = json.loads(z.read(info))
+                elif SOLID_FILE.match(info.filename) and info.file_size <= MAX_SOLID:
+                    files[info.filename] = z.read(info)
+                else:
+                    raise ConverterError(f"unexpected file in the converter's answer: {info.filename!r}")
+    except (zipfile.BadZipFile, ValueError) as e:
+        raise ConverterError(f"the converter's answer is not a zip ({e})")
+    if not isinstance(report, dict) or not report.get("ok") or sorted(report.get("files") or []) != sorted(files):
+        raise ConverterError("the converter's files and report disagree")
+    return 200, report, files
 
 
 def mode_from(env):
@@ -644,12 +751,68 @@ class Handler(BaseHTTPRequestHandler):
         m = self.store.meta(name)
         return {k: v for k, v in m.items() if k != "public"} if self.public else m
 
+    @property
+    def converter_on(self):
+        return bool(getattr(self.server, "converter_url", None)) and not self.public
+
+    def solid_state(self, name, rec):
+        if rec["ext"] != "stl" or not self.converter_on:
+            return None
+        rep = self.store.solid(name, rec["rev"])
+        return None if rep is None else ("ok" if rep.get("ok") else "refused")
+
+    def solid_view(self, name, rev, rep):
+        """a stored conversion as the API shows it: the report, with a download URL for each file"""
+        base = f"/api/models/{urllib.parse.quote(name, safe='')}/{int(rev)}/solid"
+        keys = ("ok", "reason", "solids", "faces", "volume_mm3", "size_mm", "options", "log")
+        out = {k: rep[k] for k in keys if k in rep}
+        out["files"] = [{"name": fn, "url": f"{base}/{urllib.parse.quote(fn)}"} for fn in rep.get("files") or []]
+        return out
+
+    def make_solid(self, name, rev, query):
+        """POST .../<rev>/solid: convert an STL revision with fc-convert and keep the result (#44)"""
+        if not self.converter_on:
+            return self.error(404, "no converter: set FC_VIEWER_CONVERTER_URL")
+        rec = self.store.record(name, rev)
+        if not rec:
+            return self.error(404, "no such revision")
+        if rec["ext"] != "stl":
+            return self.error(400, f"only an STL revision can be made into a solid (this one is .{rec['ext']})")
+        repair = query.get("repair", "0")
+        if repair not in ("0", "1"):
+            raise BadRequest("repair must be 0 or 1")
+        scale = query.get("scale") or ""
+        if scale:
+            try:
+                if not 1e-6 < float(scale) < 1e6:
+                    raise ValueError
+            except ValueError:
+                raise BadRequest("scale must be a number such as 1000 (metres) or 25.4 (inches)")
+        with self.server.solid_lock:  # one conversion at a time; a second POST for the same revision waits
+            done = self.store.solid(name, rec["rev"])
+            if done and done.get("ok"):
+                return self.send_json(self.solid_view(name, rec["rev"], done), 200)
+            p, _ = self.store.path(name, rec["rev"])
+            with open(p, "rb") as f:
+                data = f.read()
+            stem = os.path.splitext(safe_filename(rec["filename"]))[0] or "part"
+            try:
+                status, report, files = convert_stl(self.server.converter_url, data, stem, repair, scale)
+            except ConverterError as e:
+                return self.error(502, str(e))
+            if status in (200, 422):
+                report = dict(report, ok=status == 200, options={"repair": repair == "1", "scale": scale or None})
+                self.store.set_solid(name, rec["rev"], report, files)
+                return self.send_json(self.solid_view(name, rec["rev"], report), 201 if status == 200 else 422)
+            reason = report.get("reason") or report.get("error") or f"the converter answered {status}"
+            return self.error(503 if status == 503 else 502, reason)
+
     def do_GET(self):
         path, parts, _ = self.route()
         pub = self.public
         try:
             if parts == ["api", "config"]:
-                return self.send_json({"mode": "public" if pub else "private"})
+                return self.send_json({"mode": "public" if pub else "private", "converter": self.converter_on})
             if parts[:2] == ["api", "models"]:
                 if len(parts) == 2 or parts[2] == "":
                     return self.send_json({"models": self.store.names(public_only=pub)})
@@ -659,7 +822,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.error(404, "no such name")
                 if len(parts) == 3:
                     shown = self.store.public_revs(name)
-                    revs = [dict(r, thumbnail=self.store.thumbnail(name, r["rev"])[1], **({} if pub else {"public": r["rev"] in shown}))
+                    revs = [dict(r, thumbnail=self.store.thumbnail(name, r["rev"])[1],
+                                 **({} if pub else {"public": r["rev"] in shown, "solid": self.solid_state(name, r)}))
                             for r in revs]
                     return self.send_json({"name": name, "revisions": revs, "meta": self.visible_meta(name)})
                 if len(parts) == 4 and parts[3] == "meta":
@@ -669,6 +833,14 @@ class Handler(BaseHTTPRequestHandler):
                     rev = str(revs[-1]["rev"])
                 if pub and rev is not None and not self.store.is_public(name, rev):
                     return self.error(404, "no such revision")
+                if len(parts) in (5, 6) and parts[4] == "solid":
+                    rep = None if pub else self.store.solid(name, rev)
+                    if not rep:
+                        return self.error(404, "no solid for this revision")
+                    if len(parts) == 5:
+                        return self.send_json(self.solid_view(name, rev, rep))
+                    p = self.store.solid_file(name, rev, parts[5])
+                    return self.send_file(p, parts[5]) if p else self.error(404, "no such file")
                 if len(parts) == 5 and parts[4] == "thumbnail":
                     png, _ = self.store.thumbnail(name, rev)
                     return self.send_bytes(png, "image/png") if png else self.error(404, "no thumbnail")
@@ -773,6 +945,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise BadRequest("meta must be JSON")
                 return self.send_json(self.store.set_meta(parts[2], patch))
+            if parts[:2] == ["api", "models"] and len(parts) == 5 and parts[4] == "solid":
+                return self.make_solid(parts[2], parts[3], query)
             if parts[:2] == ["api", "models"] and len(parts) == 5 and parts[4] == "thumbnail":
                 if not self.store.revisions(parts[2]):
                     return self.error(404, "no such name")
@@ -804,10 +978,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, str(e))
 
 
-def make_server(addr, data_dir, public_url=None, public=False):
+def make_server(addr, data_dir, public_url=None, public=False, converter_url=None):
     httpd = ThreadingHTTPServer(addr, Handler)
     httpd.public_url = public_url
     httpd.public = public
+    httpd.converter_url = None if public else converter_url  # the public mode never converts (#44)
+    httpd.solid_lock = threading.Lock()
     httpd.store = Store(data_dir, read_only=public)
     httpd.themes = Themes(data_dir, read_only=public)
     httpd.quiet = True
@@ -821,17 +997,21 @@ def main():
     ap.add_argument("--data", default=os.environ.get("FC_VIEWER_DATA", os.path.join(ROOT, "data")))
     ap.add_argument("--public-url", default=None,
                     help="the URL browsers and the slicer use, e.g. https://cad.example (env FC_VIEWER_PUBLIC_URL)")
+    ap.add_argument("--converter-url", default=None,
+                    help="the fc-convert service that makes solids from STL revisions (env FC_VIEWER_CONVERTER_URL)")
     ap.add_argument("--public", action="store_true", default=mode_from(os.environ) == "public",
                     help="read-only: serve only the revisions marked public, refuse every write (env FC_VIEWER_MODE=public)")
     a = ap.parse_args()
     public_url = public_url_from({"FC_VIEWER_PUBLIC_URL": a.public_url} if a.public_url else os.environ)
+    converter_url = converter_url_from({"FC_VIEWER_CONVERTER_URL": a.converter_url} if a.converter_url else os.environ)
     for d in map(vendor_dir, VENDOR):
         if not os.path.isdir(d):
             raise SystemExit(f"missing {d}: run `npm ci --ignore-scripts` first")
-    httpd = make_server((a.host, a.port), a.data, public_url, public=a.public)
+    httpd = make_server((a.host, a.port), a.data, public_url, public=a.public, converter_url=converter_url)
     httpd.quiet = False
     print(f"fc-viewer: serving http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port}/  (data: {a.data}"
-          f"{', public URL: ' + public_url if public_url else ''}{', PUBLIC READ-ONLY MODE' if a.public else ''})", flush=True)
+          f"{', public URL: ' + public_url if public_url else ''}{', PUBLIC READ-ONLY MODE' if a.public else ''}"
+          f"{', converter: ' + converter_url if converter_url and not a.public else ''})", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
