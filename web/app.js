@@ -247,20 +247,24 @@ async function route() {
 }
 
 // ---- home -------------------------------------------------------------------
+// The last list seen, drawn at once on every visit while a new one loads: the store may be on a slow disk.
+// Each change here (delete, restore) counts up, so a list asked for before the change is dropped, not drawn.
+let known = null, changes = 0;
+
 async function renderHome({ q, n }) {
   document.title = 'fc-viewer';
   fill($('#crumbs'), h('h1', {}, 'Models'));
   fill($('#bar-right'));
   const state = { q, n };
-  let models = [], trash = [];
+  let { models, trash } = known || { models: [], trash: [] };
   const search = h('input', { type: 'search', class: 'home-search', placeholder: 'Search models', 'aria-label': 'Search models', value: q });
-  const tools = h('div', { class: 'home-tools' });
+  const buttons = h('div', { class: 'home-buttons' });
   const list = h('div', { class: 'home-list' });
   const page = h('div', { class: 'home' },
     h('h2', {}, 'Models'),
     h('p', { class: 'lede' }, PUBLIC ? 'Open a model to inspect the assembly, or compare two of its revisions.'
       : 'Every push of a name is its next revision. Open one to inspect the assembly, or compare two revisions.'),
-    tools, list);
+    h('div', { class: 'home-tools' }, search, buttons), list);
   fill($('#app'), page);
 
   const draw = () => {
@@ -277,14 +281,29 @@ async function renderHome({ q, n }) {
         h('span', { class: 'mono' }, `${pg.from}–${pg.to} of ${pg.total}`),
         h('button', { class: 'btn', disabled: pg.page === pg.pages, onclick: () => turn(pg.page + 1) }, 'Next ›')) : null);
   };
-  const load = async () => {
-    [models, trash] = await Promise.all([api('/api/models').then((r) => r.models), PUBLIC ? [] : api('/api/trash').then((r) => r.trash)]);
-    fill(tools, search,
-      trash.length ? h('button', { class: 'btn ghost', onclick: () => trashDialog(trash, load) }, `Trash (${trash.length})`) : null,
+  const show = (now) => {
+    if (JSON.stringify(now) === JSON.stringify(known) && list.childElementCount) return;  // nothing new: leave the rows alone
+    known = now;
+    ({ models, trash } = now);
+    if (!page.isConnected) return;
+    fill(buttons,  // not the search box: a refresh must not take the cursor out of it
+      trash.length ? h('button', { class: 'btn ghost', onclick: () => trashDialog(trash, restored) }, `Trash (${trash.length})`) : null,
       PUBLIC ? null : h('button', { class: 'btn primary', onclick: () => pushDialog(models) }, 'Push a revision'));
     draw();
   };
-  const remove = PUBLIC ? null : (m) => deleteDialog(m, load);
+  const load = async () => {
+    const asked = changes;
+    const [m, t] = await Promise.all([api('/api/models').then((r) => r.models), PUBLIC ? [] : api('/api/trash').then((r) => r.trash)]);
+    if (asked === changes) show({ models: m, trash: t });
+  };
+  // after a change: show it now, then ask the server for the real list
+  const changed = (now) => { changes++; show(now); return load().catch((e) => toast(escapeHtml(e.message))); };
+  const deleted = (m, id) => changed({ models: models.filter((x) => x.name !== m.name),
+    trash: [{ id, name: m.name, deleted: Date.now() / 1000, revisions: m.revisions, latest: m.latest, was: m }, ...trash] });
+  // a model deleted in this visit is known (was), so it can be shown at once; any other appears with the new list
+  const restored = (t) => changed({ models: t.was ? [...models, t.was].sort((a, b) => b.latest.created - a.latest.created) : models,
+    trash: trash.filter((x) => x.id !== t.id) });
+  const remove = PUBLIC ? null : (m) => deleteDialog(m, deleted, restored);
 
   search.addEventListener('input', () => { state.q = search.value; state.n = 1; draw(); });
   if (!PUBLIC) {  // a file dropped anywhere on the page opens the push dialog with it
@@ -297,7 +316,12 @@ async function renderHome({ q, n }) {
       if (e.dataTransfer.files[0]) pushDialog(models, e.dataTransfer.files);
     });
   }
-  try { await load(); } catch (e) { fill(list, h('p', { class: 'err' }, e.message)); }
+  if (known) show(known);
+  else fill(list, h('p', { class: 'empty' }, 'Loading…'));
+  try { await load(); } catch (e) {
+    if (known) toast(`Could not refresh the list: ${escapeHtml(e.message)}`);
+    else fill(list, h('p', { class: 'err' }, e.message));
+  }
 }
 
 // remove: (model) => ..., or null for no delete buttons
@@ -330,17 +354,17 @@ async function restoreModel(id) {
   return (await api(`/api/trash/${encodeURIComponent(id)}/restore`, { method: 'POST' })).restored;
 }
 
-function deleteDialog(m, reload) {
+function deleteDialog(m, deleted, restored) {
   const status = h('div', { class: 'dlg-status' });
   const ok = h('button', { class: 'btn primary', onclick: async () => {
     ok.disabled = true;
     try {
       const { id } = await api(`/api/models/${encodeURIComponent(m.name)}`, { method: 'DELETE' });
       dlg.close();
-      await reload();
+      deleted(m, id);
       toast(`“${escapeHtml(m.name)}” is in the trash. `, 10000).append(h('button', { class: 'btn ghost', onclick: async (e) => {
         e.target.disabled = true;
-        try { toast(`“${escapeHtml(await restoreModel(id))}” is back`); await reload(); } catch (err) { toast('Undo failed: ' + escapeHtml(err.message)); }
+        try { toast(`“${escapeHtml(await restoreModel(id))}” is back`); restored({ id, was: m }); } catch (err) { toast('Undo failed: ' + escapeHtml(err.message)); }
       } }, 'Undo'));
     } catch (err) { status.textContent = 'Delete failed: ' + err.message; ok.disabled = false; }
   } }, 'Move to trash');
@@ -352,14 +376,14 @@ function deleteDialog(m, reload) {
   cancel.focus();
 }
 
-function trashDialog(trash, reload) {
+function trashDialog(trash, restored) {
   const status = h('div', { class: 'dlg-status' });
   const dlg = openDialog('trash-dlg', h('h3', {}, 'Trash'),
     h('ul', { class: 'trash-list' }, trash.map((t) => h('li', {},
       h('b', {}, t.name), h('span', { class: 'mono', title: fmtDate(t.deleted) }, `r${t.latest.rev} · deleted ${ago(t.deleted)}`),
       h('button', { class: 'btn', onclick: async (e) => {
         e.target.disabled = true;
-        try { const name = await restoreModel(t.id); dlg.close(); toast(`“${escapeHtml(name)}” is back`); await reload(); }
+        try { const name = await restoreModel(t.id); dlg.close(); toast(`“${escapeHtml(name)}” is back`); restored(t); }
         catch (err) { status.textContent = `“${t.name}”: ${err.message}`; e.target.disabled = false; }
       } }, 'Restore')))),
     status, h('div', { class: 'dlg-btns' }, h('button', { class: 'btn ghost', onclick: () => dlg.close() }, 'Close')));

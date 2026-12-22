@@ -62,6 +62,7 @@ Solids (issue #44), only when FC_VIEWER_CONVERTER_URL names an fc-convert servic
   /api/config then says "converter": true; a revision in GET /api/models/<name> carries "solid": "ok" | "refused".
 """
 import argparse
+import concurrent.futures
 import email.parser
 import email.policy
 import hashlib
@@ -258,6 +259,8 @@ class Store:
             os.makedirs(self.root, exist_ok=True)
             os.makedirs(self.exports, exist_ok=True)
         self.lock = threading.Lock()
+        self.readers = concurrent.futures.ThreadPoolExecutor(16, "list")
+        self.embedded = set()  # the sha256 of each .FCStd known to hold a thumbnail
 
     # -- revisions ---------------------------------------------------------
     def _dir(self, name):
@@ -266,11 +269,11 @@ class Store:
         return os.path.join(self.root, name)
 
     def revisions(self, name, public_only=False):
-        p = os.path.join(self._dir(name), "revisions.json")
-        if not os.path.exists(p):
+        try:
+            with open(os.path.join(self._dir(name), "revisions.json")) as f:
+                revs = json.load(f)
+        except (FileNotFoundError, NotADirectoryError):
             return None
-        with open(p) as f:
-            revs = json.load(f)
         if public_only:
             pub = self.public_revs(name)
             revs = [r for r in revs if r["rev"] in pub]
@@ -284,21 +287,37 @@ class Store:
         return isinstance(rev, str) and rev.isdigit() and int(rev) in self.public_revs(name)
 
     def names(self, public_only=False):
-        out = []
-        for n in sorted(os.listdir(self.root)):
-            try:
-                revs = self.revisions(n, public_only)
-            except BadRequest:
-                continue
-            if revs:
-                rev = revs[-1]["rev"]
-                thumb = f"/api/models/{urllib.parse.quote(n, safe='')}/{rev}/thumbnail" if self.thumbnail(n, rev)[0] else None
-                rec = {"name": n, "revisions": len(revs), "latest": revs[-1], "thumbnail": thumb}
-                if not public_only:
-                    rec["public"] = len(self.public_revs(n))
-                out.append(rec)
-        out.sort(key=lambda m: m["latest"]["created"], reverse=True)
-        return out
+        # On a network disk each small read is a wait, so the models are read in parallel, each file once.
+        found = self.readers.map(lambda n: self._summary(n, public_only), sorted(os.listdir(self.root)))
+        return sorted((m for m in found if m), key=lambda m: m["latest"]["created"], reverse=True)
+
+    def _summary(self, name, public_only):
+        """one model's entry in the list, or None if it has nothing to show"""
+        try:
+            revs = self.revisions(name)
+            shown = set(self.meta(name).get("public") or []) if revs else set()
+        except BadRequest:
+            return None
+        if public_only:
+            revs = [r for r in revs or [] if r["rev"] in shown]
+        if not revs:
+            return None
+        latest = revs[-1]
+        thumb = f"/api/models/{urllib.parse.quote(name, safe='')}/{latest['rev']}/thumbnail" if self.has_thumbnail(name, latest) else None
+        m = {"name": name, "revisions": len(revs), "latest": latest, "thumbnail": thumb}
+        return m if public_only else dict(m, public=len(shown))
+
+    def has_thumbnail(self, name, rec):
+        """whether thumbnail() would find one, without reading it"""
+        if os.path.isfile(self._thumb_file(name, rec["rev"])):
+            return True
+        if rec["ext"] != "fcstd":
+            return False
+        # What is inside a file never changes, so a thumbnail found once is remembered. A miss is not: it may
+        # have been a read error.
+        if rec["sha256"] not in self.embedded and fcstd_thumbnail(os.path.join(self._dir(name), f"{rec['rev']}.fcstd")):
+            self.embedded.add(rec["sha256"])
+        return rec["sha256"] in self.embedded
 
     def add(self, name, filename, data, message="", created=None):
         """store data as the next revision of name; returns (revision record, created?)"""
@@ -416,11 +435,11 @@ class Store:
 
     # -- per-name metadata -------------------------------------------------------
     def meta(self, name):
-        p = os.path.join(self._dir(name), "meta.json")
-        if not os.path.isfile(p):
+        try:
+            with open(os.path.join(self._dir(name), "meta.json")) as f:
+                return json.load(f)
+        except (FileNotFoundError, NotADirectoryError):
             return {}
-        with open(p) as f:
-            return json.load(f)
 
     def set_meta(self, name, patch):
         """apply a patch: only the keys it names change, and null clears a key"""

@@ -101,6 +101,7 @@ main { position: fixed; inset: var(--bar) 0 0 0; }
 
 /* the search, the trash and Push stay in reach while the list scrolls */
 .home-tools { position: sticky; top: -46px; z-index: 5; display: flex; align-items: center; gap: 8px; padding: 10px 0; background: var(--paper); }
+.home-buttons { display: flex; align-items: center; gap: 8px; }
 .home-search { flex: 1; min-width: 0; max-width: 340px; margin-right: auto; border: 1px solid var(--line); background: var(--input); padding: 5px 8px; }
 .home-search:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .home.drag { box-shadow: inset 0 0 0 3px var(--accent); }
