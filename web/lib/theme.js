@@ -7,7 +7,7 @@
 
 export const THEME_VARS = [
   '--paper', '--paper-2', '--card', '--input', '--hover', '--ink', '--ink-2', '--ink-3', '--line', '--rule',
-  '--accent', '--accent-ink', '--accent-hover', '--accent-soft', '--select-bg', '--select-fg', '--focus', '--shadow',
+  '--accent', '--accent-ink', '--accent-hover', '--accent-soft', '--link', '--select-bg', '--select-fg', '--focus', '--shadow',
   '--viewport-top', '--viewport-bottom', '--viewport-dot',
 ];
 
@@ -15,7 +15,7 @@ export const BUILTIN = {
   light: {
     '--paper': '#efece4', '--paper-2': '#e7e3d8', '--card': '#f7f5ef', '--input': '#f7f5ef', '--hover': '#e7e3d8',
     '--ink': '#1d1c19', '--ink-2': '#5f5b51', '--ink-3': '#8f8a7d', '--line': '#1d1c19', '--rule': '#d3cdbf',
-    '--accent': '#e5531a', '--accent-ink': '#ffffff', '--accent-hover': '#c8430f', '--accent-soft': '#f6d9cb',
+    '--accent': '#e5531a', '--accent-ink': '#ffffff', '--accent-hover': '#c8430f', '--accent-soft': '#f6d9cb', '--link': '#e5531a',
     '--select-bg': '#dbe6ff', '--select-fg': '#1d1c19', '--focus': '#1e6bff', '--shadow': 'rgba(29,28,25,.12)',
     '--viewport-top': '#efece4', '--viewport-bottom': '#e6e2d8', '--viewport-dot': 'rgba(29,28,25,.11)',
   },
@@ -23,7 +23,7 @@ export const BUILTIN = {
   dark: {
     '--paper': '#1e1f21', '--paper-2': '#2a2c2f', '--card': '#26282b', '--input': '#303235', '--hover': '#2f3236',
     '--ink': '#e6e4df', '--ink-2': '#a9a59c', '--ink-3': '#75716a', '--line': '#5a5d62', '--rule': '#3a3d41',
-    '--accent': '#f06a33', '--accent-ink': '#ffffff', '--accent-hover': '#ff8150', '--accent-soft': '#4a2a1c',
+    '--accent': '#f06a33', '--accent-ink': '#ffffff', '--accent-hover': '#ff8150', '--accent-soft': '#4a2a1c', '--link': '#f06a33',
     '--select-bg': '#1f3a66', '--select-fg': '#e6e4df', '--focus': '#4c8dff', '--shadow': 'rgba(0,0,0,.35)',
     '--viewport-top': '#9a9ea4', '--viewport-bottom': '#63676d', '--viewport-dot': 'rgba(0,0,0,.10)',
   },
@@ -134,6 +134,40 @@ export function lightness(s) { const c = parseColor(s); return c ? toHsl(c).l : 
 
 const relLum = (c) => (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
 
+// WCAG contrast ratio of two opaque colours, 1..21
+export function contrast(a, b) {
+  const lum = (s) => {
+    const c = parseColor(s);
+    const [r, g, bl] = [c.r, c.g, c.b].map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+const bestTextOn = (color) => (contrast('#ffffff', color) > contrast('#000000', color) ? '#ffffff' : '#000000');
+
+// The accent and link roles of theme-guide's spec, with this app's own accent as the fallback:
+// https://github.com/dvystrcil/theme-guide/blob/main/docs/roles.md
+const MIN_CONTRAST = 3; // against the editor background
+function accentRoles(c, bg, builtinAccent) {
+  const readable = (...keys) => {
+    for (const key of keys) {
+      const color = over(c[key], bg);
+      if (color && contrast(color, bg) >= MIN_CONTRAST) return { key, color };
+    }
+    return null;
+  };
+  const found = readable('button.background', 'focusBorder', 'textLink.foreground');
+  const accent = found?.color || builtinAccent;
+  const isButton = found?.key === 'button.background';
+  return {
+    accent, isButton, fromTheme: !!found,
+    ink: (isButton && over(c['button.foreground'], accent)) || bestTextOn(accent),
+    link: readable('textLink.foreground')?.color || accent,
+  };
+}
+
 // the 3D work area: for a dark theme a lighter, desaturated shade of the editor background
 // in a mid-grey range (dark parts stay visible); for a light theme the background itself, a touch darker below
 export function viewportFor(bg, type) {
@@ -167,7 +201,8 @@ export function vscodeToTheme(t) {
   const on = (k, bg = paper) => (col(k) ? over(c[k], bg) : null);
   const fg = on('editor.foreground') || on('foreground');
   const ink = fg || base['--ink'];
-  const accent = on('button.background') || base['--accent'];
+  const role = accentRoles(c, editorBg || base['--card'], base['--accent']);
+  const accent = role.accent;
   const vars = {
     '--paper': paper,
     '--paper-2': on('sideBarSectionHeader.background') || base['--paper-2'],
@@ -180,9 +215,10 @@ export function vscodeToTheme(t) {
     '--line': on('contrastBorder') || (fg ? mix(ink, paper, type === 'dark' ? 0.6 : 0.2) : base['--line']),
     '--rule': on('panel.border') || (fg ? mix(ink, paper, 0.8) : base['--rule']),
     '--accent': accent,
-    '--accent-ink': on('button.foreground', accent) || base['--accent-ink'],
-    '--accent-hover': on('button.hoverBackground') || (col('button.background') ? mix(accent, type === 'dark' ? '#ffffff' : '#000000', 0.15) : base['--accent-hover']),
-    '--accent-soft': col('button.background') ? mix(accent, paper, 0.75) : base['--accent-soft'],
+    '--accent-ink': role.ink,
+    '--accent-hover': (role.isButton && on('button.hoverBackground')) || (role.fromTheme ? mix(accent, type === 'dark' ? '#ffffff' : '#000000', 0.15) : base['--accent-hover']),
+    '--accent-soft': role.fromTheme ? mix(accent, paper, 0.75) : base['--accent-soft'],
+    '--link': role.link,
     '--select-bg': on('list.activeSelectionBackground') || base['--select-bg'],
     '--select-fg': on('list.activeSelectionForeground') || (fg ? ink : base['--select-fg']),
     '--focus': on('focusBorder') || base['--focus'],

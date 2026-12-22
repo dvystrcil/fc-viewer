@@ -21,6 +21,7 @@
   --accent-ink: #ffffff;
   --accent-hover: #c8430f;
   --accent-soft: #f6d9cb;
+  --link: #e5531a;
   --select-bg: #dbe6ff;
   --select-fg: #1d1c19;
   --focus: #1e6bff;
@@ -122,7 +123,7 @@ main { position: fixed; inset: var(--bar) 0 0 0; }
 .bom td.q { font: 12px var(--mono); color: var(--ink-2); white-space: nowrap; padding-right: 8px; text-align: right; width: 1%; }
 .bom .other-lic { margin-top: 6px; font-size: 12px; color: var(--ink-2); }
 .lic { font: 12px var(--mono); color: var(--ink-2); margin-left: 10px; white-space: nowrap; }
-a.lic { text-decoration: underline dotted; }
+a.lic { color: var(--link); text-decoration: underline dotted; }
 .crumbs .lic { min-width: 12ch; overflow: hidden; text-overflow: ellipsis; }
 .doc-note { position: relative; flex: 0 1 36ch; min-width: 18ch; margin-left: 10px; font: 12px var(--mono); color: var(--ink-2); }
 .doc-note summary { display: flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; }

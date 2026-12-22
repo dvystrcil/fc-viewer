@@ -1,0 +1,14 @@
+// Synthetic test theme written for theme-guide: CRLF line endings, hc-light, short hex.
+{
+  "name": "Fixture Édge Çase — hc",
+  "type": "hc-light",
+  "colors": {
+    "editor.background": "#fff",
+    "editor.foreground": "#123",
+    "button.background": "#0a68",
+    "focusBorder": " #c0392b ",
+    "list.hoverBackground": "#00000010",
+    "terminal.ansiRed": "#B00",
+    "terminal.ansiGreen": "\t#2a2",
+  },
+}

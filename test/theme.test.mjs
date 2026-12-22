@@ -130,3 +130,60 @@ test('a JSONC theme file from disk maps end to end', async () => {
   assert.equal(t.vars['--ink-2'], '#93a4b5');
   assert.ok(lightness(t.vars['--viewport-top']) > lightness(t.vars['--paper']) + 0.3);
 });
+
+// ---- accent and link roles: theme-guide docs/roles.md ----------------------------------
+// The roles-* fixtures are copies of theme-guide's tests/fixtures; the values are its expected roles.
+const fixture = async (name) => {
+  const { readFile } = await import('node:fs/promises');
+  return vscodeToTheme(parseThemeText(await readFile(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'))).vars;
+};
+const pick = (v) => ({ accent: v['--accent'], ink: v['--accent-ink'], link: v['--link'] });
+
+test('roles: a readable button.background is the accent, and the link has its own colour', async () => {
+  assert.deepEqual(pick(await fixture('roles-full-dark.jsonc')), { accent: '#e0a040', ink: '#101010', link: '#60a0e0' });
+});
+
+test('roles: an accent below 3:1 is skipped for focusBorder', async () => {
+  assert.deepEqual(pick(await fixture('roles-low-contrast-accent.json')), { accent: '#40c0a0', ink: '#000000', link: '#40c0a0' });
+});
+
+test('roles: a see-through button colour is judged after flattening', async () => {
+  assert.deepEqual(pick(await fixture('roles-edge-hc-light.jsonc')), { accent: '#c0392b', ink: '#ffffff', link: '#c0392b' });
+});
+
+test('roles: text, hover and soft follow an accent that is not the button colour', () => {
+  const v = vscodeToTheme({ type: 'dark', colors: {
+    'editor.background': '#202020', 'button.background': '#252525', 'button.foreground': '#ff0000',
+    'button.hoverBackground': '#00ff00', 'textLink.foreground': '#40c0a0',
+  } }).vars;
+  assert.deepEqual(pick(v), { accent: '#40c0a0', ink: '#000000', link: '#40c0a0' });
+  assert.equal(v['--accent-hover'], '#5dc9ae'); // 15% towards white
+  assert.equal(v['--accent-soft'], '#284840');  // 75% towards the panel
+});
+
+test('roles: contrast is measured against editor.background, not the side bar', () => {
+  const colors = { 'editor.background': '#202020', 'sideBar.background': '#f0f0f0', 'focusBorder': '#40c0a0' };
+  // readable on the editor only: kept
+  assert.equal(vscodeToTheme({ type: 'dark', colors: { ...colors, 'button.background': '#e0e0a0' } }).vars['--accent'], '#e0e0a0');
+  // readable on the side bar only: skipped
+  assert.equal(vscodeToTheme({ type: 'dark', colors: { ...colors, 'button.background': '#303030' } }).vars['--accent'], '#40c0a0');
+});
+
+test('roles: with no usable accent the built-in one is used, link included', () => {
+  for (const [type, bg] of [['light', '#ffffff'], ['dark', '#202020']]) {
+    const b = BUILTIN[type];
+    const v = vscodeToTheme({ type, colors: { 'editor.background': bg, 'button.background': bg, 'textLink.foreground': bg, 'button.hoverBackground': '#00ff00' } }).vars;
+    for (const k of ['--accent', '--accent-hover', '--accent-soft']) assert.equal(v[k], b[k], `${type} ${k}`);
+    assert.equal(v['--link'], b['--accent'], type);
+  }
+});
+
+test('--link is a theme variable everywhere, and the licence link uses it', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const css = await readFile(new URL('../web/style.css', import.meta.url), 'utf8');
+  assert.ok(THEME_VARS.includes('--link'));
+  for (const t of ['light', 'dark']) assert.ok(parseColor(BUILTIN[t]['--link']), t);
+  const root = /:root \{([\s\S]*?)\n\}/.exec(css)[1];
+  assert.equal(/--link: (#\w+);/.exec(root)?.[1], BUILTIN.light['--link']);
+  assert.match(css, /^a\.lic \{[^}]*color: var\(--link\)/m);
+});
