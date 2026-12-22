@@ -605,6 +605,7 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
   timeouts, cancelling, size caps, forged zip headers, include loops, `../` escapes).
 - `test/test_version.py`: the version in `/api/config` and the top bar comes from `package.json`,
   and the image has that file.
+- `test/test_model_list.py`: the model list, and that building it reads no file twice.
 - `test/register.test.mjs` and `test/test_trash.py`: the Models page's search and paging, and
   deleting and restoring a model.
 - `test/test_themes.py`: saving, listing and deleting imported themes, and what is refused.
