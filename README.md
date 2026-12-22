@@ -350,11 +350,15 @@ Its `colors` map onto the variables:
 | `sideBarSectionHeader.background` | section headers |
 | `list.hoverBackground` / `list.activeSelectionBackground` (`…Foreground`) | tree hover / selection |
 | `focusBorder` | focus rings |
-| `button.background` / `button.foreground` (`button.hoverBackground`) | the accent: primary buttons, sliders |
+| `button.background`, else `focusBorder`, else `textLink.foreground`: the first with at least 3:1 contrast | the accent: primary buttons, sliders |
+| `button.foreground` / `button.hoverBackground`, if the accent is `button.background`; else derived from the accent | text on the accent / its hover |
+| `textLink.foreground` with at least 3:1 contrast, else the accent | licence links |
 | `input.background` | inputs and selects |
 | `panel.border` | rules |
 
-Translucent colours (`#rrggbbaa`) are flattened over the panel colour. Any missing key
+The accent and link rules are [theme-guide's roles](https://github.com/dvystrcil/theme-guide/blob/main/docs/roles.md);
+contrast is measured against `editor.background`. Translucent colours (`#rrggbbaa`) are
+flattened over the panel colour (accent and link: over `editor.background`). Any missing key
 falls back to the built-in Light or Dark, chosen by the theme's `type`. The file import
 fetches nothing. Try `test/fixtures/harbour-night.color-theme.jsonc`.
 
