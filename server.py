@@ -153,6 +153,7 @@ def check_bundle(data):
 EXPORT_EXTS = {"stl", "3mf", "obj", "step", "stp"}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}$")
 MAX_UPLOAD = 1 << 30  # 1 GiB
+MAX_DRAIN = 16 << 20  # how much of a refused body is read and dropped
 MAX_THUMB = 512 << 10  # a 256 px PNG is ~20-80 KiB
 MAX_META = 64 << 10
 MAX_THEME = 256 << 10  # a theme's colours as JSON; a full theme is ~20-60 KiB
@@ -977,6 +978,12 @@ class Handler(BaseHTTPRequestHandler):
     def read_body(self, limit=MAX_UPLOAD):
         n = int(self.headers.get("Content-Length") or 0)
         if n > limit:
+            # Read what was sent (within reason) before refusing it: closing on unread data resets the
+            # connection, and the sender gets a broken pipe in place of the reason.
+            left = min(n, MAX_DRAIN)
+            while left and (chunk := self.rfile.read(min(left, 1 << 16))):
+                left -= len(chunk)
+            self.close_connection = True
             raise BadRequest(f"body too large (max {limit} bytes)")
         return self.rfile.read(n) if n else b""
 

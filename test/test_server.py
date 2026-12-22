@@ -308,6 +308,15 @@ class Api(unittest.TestCase):
         self.assertEqual(self.json("GET", "/api/models/bracket")[1]["revisions"][0]["thumbnail"], None)
         self.assertEqual(self.json("GET", "/api/models")[1]["models"][0]["thumbnail"], None)
 
+    def test_a_body_that_is_too_large_is_answered_not_cut_off(self):
+        # refused without being read, a body larger than the socket buffers ends in a broken pipe at the sender
+        self.push("bracket", "a.step", b"one")
+        big = self.png(b"\x00" * (6 << 20))
+        for _ in range(5):
+            st, r = self.json("POST", "/api/models/bracket/1/thumbnail", big)
+            self.assertEqual(st, 400)
+            self.assertIn("too large", r["error"])
+
     def test_thumbnail_paths_are_safe(self):
         self.push("bracket", "a.step", b"one")
         png = self.png()
