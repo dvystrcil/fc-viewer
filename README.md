@@ -89,8 +89,10 @@ Settings are environment variables:
 Set `FC_VIEWER_PUBLIC_URL` when a reverse proxy sits in front (TLS, another host name or
 port). **Send to slicer** builds its download link from it; unset, the link is
 `http://<the request's Host header>/export/…`, which is wrong behind a TLS proxy. It is
-`--public-url` on the command line. Theme import fetches from the extension registries
-directly, so the server needs outbound HTTPS to them; it does not use a proxy.
+`--public-url` on the command line.
+
+The server needs no internet access. Importing a theme from a URL is a download by the
+browser, from Open VSX.
 
 ## Sharing revisions publicly (read-only mode)
 
@@ -369,18 +371,21 @@ fetches nothing. Try `test/fixtures/harbour-night.color-theme.jsonc`.
 - an Open VSX link: `https://open-vsx.org/extension/<publisher>/<extension>`
 - or just `<publisher>.<extension>`
 
-The **server** downloads the extension (`themeimport.py`), because a browser can't (CORS).
-It tries Open VSX first, then the Marketplace's `vspackage` endpoint. Safeguards:
+Whichever form you use, the extension must be on [Open VSX](https://open-vsx.org). One that is
+only on the Marketplace is refused with a message; import its theme `.json` file instead.
 
-- **Fetch:** https only, to `open-vsx.org`, `openvsx.eclipsecontent.org`,
-  `marketplace.visualstudio.com` and `*.gallery.vsassets.io`. Every redirect is checked
-  against the same list. Up to 5 redirects, a 20 s timeout, and 30 MB at most, counted
-  while reading and again after gunzip.
-- **Unpack:** the `.vsix` is read as a zip in memory, never extracted to disk. Only
-  `extension/package.json`, the files `contributes.themes` lists and their `include` chain
-  are read (8 files deep at most, no loops). Paths that leave `extension/` are refused.
-  Each member is capped at 4 MB, whatever its zip header claims.
+Your **browser** downloads the extension (`web/lib/vsix.js`) and sends the server only the
+chosen theme's name, type and colours. Safeguards:
+
+- **Fetch:** https only, to `open-vsx.org` and `openvsx.eclipsecontent.org`, checked before
+  each request and again where its redirects end. A 60 s limit per request, and 30 MB at
+  most, counted while reading. Closing the dialog stops the download.
+- **Unpack:** the `.vsix` is read as a zip in memory. Only `extension/package.json`, the
+  files `contributes.themes` lists and their `include` chain are read (8 files deep at most,
+  no loops). Paths that leave `extension/` are refused. Each member is capped at 4 MB,
+  whatever its zip header claims.
 - **Parse:** the JSON is parsed and nothing else. No code from the extension runs.
+- **Save:** the server keeps only the known fields, and only colours that are hex values.
 
 If the extension has several themes, the dialog lists them and you pick one. The chosen
 theme is stored as plain JSON in `data/themes/<id>.json`, appears in the menu under
@@ -417,9 +422,8 @@ API: `GET /api/models`, `GET /api/models/<name>` (revisions, each with
 `POST|PUT /api/models/<name>`, `GET|POST /api/models/<name>/<rev>/thumbnail` (PNG only,
 512 KiB at most), `GET|PUT /api/models/<name>/meta` (`{"orientation": [x, y, z, w]}`, a unit
 quaternion; `null` clears it), `POST /api/exports?filename=<f>.stl` and `GET /export/<token>/<file>`.
-Themes: `POST /api/themes/import` with `{"url": …}`. It answers `{"choose": [...], "preselect", "matched"}`
-when the extension has several themes. Send it again with `"theme": <index>` and the theme is
-stored (201). Also `GET /api/themes`, and `GET|DELETE /api/themes/<id>`.
+Themes: `POST /api/themes` with `{"extension": "publisher.extension", "label", "name", "type":
+"light"|"dark", "colors": {…}}` stores a theme (201). Also `GET /api/themes`, and `GET|DELETE /api/themes/<id>`.
 
 ## Bundles
 
@@ -583,8 +587,9 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
 - `test/test_packaging.py`: the licence table against `package.json`, and `compose.yaml`.
 - `test/test_dockerfile.py`: the image's contract, read from the `Dockerfile`: bases pinned
   by digest, `npm ci --ignore-scripts`, a numeric non-root user, `/data`, the health check.
-- `test/test_themeimport.py`: theme import from URL, with the network mocked (redirects,
-  size caps, forged zip headers, include loops, `../` escapes).
+- `test/vsix.test.mjs`: theme import from URL, with the network mocked (hosts, redirects,
+  timeouts, cancelling, size caps, forged zip headers, include loops, `../` escapes).
+- `test/test_themes.py`: saving, listing and deleting imported themes, and what is refused.
 - `tools/check-solid.mjs` + `tools/check_solid_fc.py`: Make solid end to end in a headless
   browser against a running fc-viewer and fc-convert (upload, convert, download both files,
   a refused mesh retried with repair), then each download opened in FreeCAD as one valid
@@ -633,10 +638,10 @@ A release is by hand (fc-viewer has no release workflow of its own). After the f
 
 - No auth and no TLS. It is meant for a trusted LAN only. **Don't expose it to the internet**,
   not even behind a reverse proxy or a tunnel: anyone who can reach the server can push and
-  overwrite files, change a model's orientation, delete themes and make it fetch themes from
-  the registries listed above. To share chosen revisions outside, use the read-only public
-  mode: [Sharing revisions publicly](#sharing-revisions-publicly-read-only-mode).
-- Theme import always takes the extension's latest version and reads only `colors`.
+  overwrite files, change a model's orientation, and add or delete themes. To share
+  chosen revisions outside, use the read-only public mode:
+  [Sharing revisions publicly](#sharing-revisions-publicly-read-only-mode).
+- Theme import always takes the extension's latest version, from Open VSX only, and reads only `colors`.
 - `App::Link` is handled (the linked subtree under the link's placement) but untested.
   Link arrays (`ElementCount`) are not expanded.
 - No section caps as solid polygons: cut faces are back faces painted amber.

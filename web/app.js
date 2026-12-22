@@ -6,6 +6,7 @@ import { loadModel, exportMeshes } from './lib/loader.js';
 import { partKeys, signature, diffParts } from './lib/compare.js';
 import { slicerUrl, exportFilename, toBinaryStl, EXPORT_TESSELLATION } from './lib/slicer.js';
 import { BUILTIN, THEME_VARS, parseThemeText, vscodeToTheme } from './lib/theme.js';
+import { importFromOpenVsx, loadTheme, parseRef, preselect } from './lib/vsix.js';
 import { IDENTITY, rotate90, layFaceDown, isIdentity, validOrientation } from './lib/orient.js';
 import { KEYS, VIEWS, NAV_SCALE, pickCube, drawNavCube } from './lib/navcube.js';
 import { orbitAbout } from './lib/controls.js';
@@ -108,21 +109,25 @@ async function loadServerThemes() {
   renderThemeCtl();
 }
 
-// "Import theme from URL…": the server fetches the extension's .vsix; if it holds several themes, pick one here
+// "Import theme from URL…": this page fetches the extension's .vsix from Open VSX (vsix.js) and
+// saves the chosen theme on the server; if the extension holds several themes, pick one here
 function themeUrlDialog() {
   const dlg = h('dialog', { class: 'theme-url-dlg' });
-  const input = h('input', { type: 'url', class: 'theme-url', placeholder: 'https://vscodethemes.com/e/publisher.extension/theme  or  publisher.extension', spellcheck: false });
+  const input = h('input', { type: 'text', inputmode: 'url', class: 'theme-url', placeholder: 'https://vscodethemes.com/e/publisher.extension/theme  or  publisher.extension', spellcheck: false });
   const status = h('div', { class: 'theme-url-status' });
   const list = h('div', { class: 'theme-url-list' });
   const go = h('button', { class: 'btn', type: 'submit' }, 'Fetch');
   const cancel = h('button', { class: 'btn ghost', type: 'button', onclick: () => dlg.close() }, 'Cancel');
-  let pending = null;  // {url, choose}
-  const finish = async (body) => {
-    const t = await api('/api/themes/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const closed = new AbortController();  // closing the dialog stops the download
+  let pending = null;  // {extension, vsix}: fetched, waiting for a pick
+  const save = async ({ extension, vsix }, index) => {
+    const t = await loadTheme(vsix, index);
+    closed.signal.throwIfAborted();
+    const saved = await api('/api/themes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ extension, ...t }) });
     await loadServerThemes();
-    await useServerTheme(t.id);
+    await useServerTheme(saved.id);
     dlg.close();
-    toast(`Theme “${escapeHtml(t.name)}” imported (${t.type}) from ${escapeHtml(t.source.extension)}`);
+    toast(`Theme “${escapeHtml(saved.name)}” imported (${saved.type}) from ${escapeHtml(extension)}`);
   };
   const form = h('form', { method: 'dialog', onsubmit: async (e) => {
     e.preventDefault();
@@ -132,27 +137,29 @@ function themeUrlDialog() {
         const picked = list.querySelector('input[name=theme-pick]:checked');
         if (!picked) { status.textContent = 'Pick a theme.'; return; }
         status.textContent = 'Importing…';
-        return await finish({ url: pending.url, theme: Number(picked.value) });
+        return await save(pending, Number(picked.value));
       }
-      status.textContent = 'Fetching the extension…';
-      const url = input.value.trim();
-      const r = await api('/api/themes/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
-      if (!r.choose) { await loadServerThemes(); await useServerTheme(r.id); dlg.close(); toast(`Theme “${escapeHtml(r.name)}” imported (${r.type})`); return; }
-      pending = { url, choose: r.choose };
-      fill(list, ...r.choose.map((t) => h('label', { class: 'theme-pick' },
-        h('input', { type: 'radio', name: 'theme-pick', value: t.index, checked: t.index === r.preselect }),
+      const { pub, ext, slug } = parseRef(input.value);
+      status.textContent = 'Fetching the extension from Open VSX…';
+      const { vsix, themes } = await importFromOpenVsx(pub, ext, undefined, { signal: closed.signal });
+      const got = { extension: `${pub}.${ext}`, vsix };
+      if (themes.length === 1) return await save(got, themes[0].index);
+      pending = got;
+      const pre = preselect(themes, slug);
+      fill(list, ...themes.map((t) => h('label', { class: 'theme-pick' },
+        h('input', { type: 'radio', name: 'theme-pick', value: t.index, checked: t.index === pre }),
         ` ${t.label} `, h('span', { class: 'muted' }, t.uiTheme))));
-      status.textContent = `${r.extension} has ${r.choose.length} themes. ` +
-        (r.preselect != null ? `Preselected “${r.choose[r.preselect].label}” (matched the URL's theme slug by ${r.matched}).` : 'Pick one.');
+      status.textContent = `${got.extension} has ${themes.length} themes. ` +
+        (pre != null ? `Preselected “${themes.find((t) => t.index === pre).label}” from the link.` : 'Pick one.');
       input.disabled = true;
       go.textContent = 'Import';
     } catch (err) { status.textContent = 'Import failed: ' + err.message; }
     finally { go.disabled = false; }
   } }, h('h3', {}, 'Import theme from URL'),
-  h('p', { class: 'muted' }, 'A vscodethemes.com, Marketplace or Open VSX link, or publisher.extension. The server downloads the extension (Open VSX first, then the Marketplace), reads only its theme JSON, and keeps a copy in data/themes/ so it works offline.'),
+  h('p', { class: 'muted' }, 'A vscodethemes.com, Marketplace or Open VSX link, or publisher.extension. Your browser downloads the extension from Open VSX and reads only its theme JSON. The server keeps a copy of the theme, so it works offline.'),
   input, list, status, h('div', { class: 'dlg-btns' }, cancel, go));
   dlg.append(form);
-  dlg.addEventListener('close', () => dlg.remove());
+  dlg.addEventListener('close', () => { closed.abort(); dlg.remove(); });
   document.body.append(dlg);
   dlg.showModal();
   input.focus();
