@@ -1149,12 +1149,23 @@ function mergeTransformed(list) {
   return { positions, index };
 }
 
+// the running version beside the name, linked to its release notes (the public mode sends none)
+function showVersion(v) {
+  if (!/^\d+\.\d+\.\d+$/.test(v || '')) return;
+  const el = $('#ver');
+  el.textContent = 'v' + v;
+  el.href = `https://github.com/dvystrcil/fc-viewer/releases/tag/v${v}`;
+  el.title = `fc-viewer ${v}: release notes`;
+  el.hidden = false;
+}
+
 // start (after every class above is defined)
 (async () => {
   try {
     const cfg = await api('/api/config');
     PUBLIC = cfg.mode === 'public';
     CONVERTER = !!cfg.converter && !PUBLIC;
+    showVersion(cfg.version);
   } catch { /* an older server: private, no converter */ }
   document.body.classList.toggle('public', PUBLIC);
   applyTheme();

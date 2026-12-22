@@ -37,7 +37,8 @@ API
                                            {"public": [rev, ...]} (the revisions --public serves)
   PUT  /api/models/<name>/meta           set the keys a JSON patch names; null clears a key. Kept in meta.json,
                                            never in the files.
-  GET  /api/config                       {"mode": "private" | "public" (--public), "converter": true | false}
+  GET  /api/config                       {"mode": "private" | "public" (--public), "converter": true | false,
+                                           "version": "x.y.z" (not in the public mode)}
   POST /api/themes                       {"extension": "pub.ext", "label", "uiTheme"?, "name", "type": "light" | "dark",
                                            "colors": {key: "#hex"}}: save a theme in <data>/themes/. The browser fetches it
                                            from Open VSX (web/lib/vsix.js); the server makes no request for it
@@ -80,6 +81,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ROOT, "web")
+
+
+def read_version(path):
+    """the "version" of a package.json, or None"""
+    try:
+        with open(path) as f:
+            v = json.load(f)["version"]
+        return v if isinstance(v, str) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+VERSION = read_version(os.path.join(ROOT, "package.json"))
 NODE_MODULES = os.path.join(ROOT, "node_modules")
 VENDOR = {  # /vendor/<name>/ -> (npm package, its directory served read-only, no listing)
     "three": ("three", ""),
@@ -799,7 +813,8 @@ class Handler(BaseHTTPRequestHandler):
         pub = self.public
         try:
             if parts == ["api", "config"]:
-                return self.send_json({"mode": "public" if pub else "private", "converter": self.converter_on})
+                return self.send_json({"mode": "public" if pub else "private", "converter": self.converter_on,
+                                       **({} if pub else {"version": VERSION})})
             if parts[:2] == ["api", "models"]:
                 if len(parts) == 2 or parts[2] == "":
                     return self.send_json({"models": self.store.names(public_only=pub)})

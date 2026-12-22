@@ -114,7 +114,7 @@ class Solid(unittest.TestCase):
 
     def test_off_when_unset(self):
         base = self.start()
-        self.assertEqual(self.json("GET", "/api/config", base=base), (200, {"mode": "private", "converter": False}))
+        self.assertEqual(self.json("GET", "/api/config", base=base), (200, {"mode": "private", "converter": False, "version": server.VERSION}))
         self.push("part", "part.stl", CUBE)
         st, body = self.json("POST", "/api/models/part/1/solid", b"", base=base)
         self.assertEqual(st, 404)
@@ -123,7 +123,7 @@ class Solid(unittest.TestCase):
         self.assertEqual(StubConverter.calls, [])
 
     def test_on_when_set(self):
-        self.assertEqual(self.json("GET", "/api/config"), (200, {"mode": "private", "converter": True}))
+        self.assertEqual(self.json("GET", "/api/config"), (200, {"mode": "private", "converter": True, "version": server.VERSION}))
 
     def test_converter_url_setting(self):
         self.assertIsNone(server.converter_url_from({}))
