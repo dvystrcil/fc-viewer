@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { filterModels, paginate, homeHash, parseHome, revisionUrl } from '../web/lib/register.js';
+import { filterModels, paginate, homeHash, keptFor, parseHome, revisionUrl } from '../web/lib/register.js';
 
 const M = (name, message = '', filename = 'x.step') => ({ name, latest: { message, filename } });
 const names = (l) => l.map((m) => m.name);
@@ -42,4 +42,13 @@ test('a revision is fetched by its content too: a deleted name pushed again must
   assert.notEqual(a, b);
   const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
   assert.match(app, /fetch\(revisionUrl\(name, rec\)\)/);
+});
+
+test('keptFor: the days a deleted model has left, never "0 days" and nothing when the trash is kept', () => {
+  const day = 86400, now = 1e9;
+  assert.equal(keptFor(now, 90, now), 'removed in 90 days');
+  assert.equal(keptFor(now - 88.5 * day, 90, now), 'removed in 2 days');
+  assert.equal(keptFor(now - 89.5 * day, 90, now), 'removed within a day');
+  assert.equal(keptFor(now - 95 * day, 90, now), 'removed within a day');
+  assert.equal(keptFor(now, 0, now), '');
 });

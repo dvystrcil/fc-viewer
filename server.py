@@ -39,7 +39,8 @@ API
                                            never in the files.
   DELETE /api/models/<name>              move the whole model to <data>/trash/; returns {"id", "name"}
   GET  /api/trash                        {"trash": [{"id", "name", "deleted", "revisions", "latest"}]}, newest first
-  POST /api/trash/<id>/restore           move it back; 409 if a model has that name now. Nothing empties the trash.
+  POST /api/trash/<id>/restore           move it back; 409 if a model has that name now. The list also has
+                                           "days": models are removed for good that long after deletion (0: never)
                                            (none of these three in the public mode)
   GET  /api/config                       {"mode": "private" | "public" (--public), "converter": true | false,
                                            "version": "x.y.z" (not in the public mode)}
@@ -163,6 +164,8 @@ SOLID_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(FCStd|step)$")
 PUBLIC_MAX_AGE = 600  # seconds a cache may keep a public revision file: the most an unpublish waits
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 EXPORT_TTL = 3600
+TRASH_DAYS = 90  # a deleted model is removed for good after this many days (FC_VIEWER_TRASH_DAYS)
+TRASH_CHECK = 6 * 3600  # seconds between looks
 TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm",
          ".css": "text/css", ".html": "text/html; charset=utf-8", ".json": "application/json",
          ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".stl": "model/stl", ".3mf": "model/3mf"}
@@ -525,6 +528,30 @@ class Store:
             os.rename(src, self._dir(name))
             return name
 
+    def purge_trash(self, days, now=None):
+        """remove for good what was deleted more than this many days ago (0: nothing); returns the ids.
+        The age is the time in the id, so copying or touching the files doesn't change it. Anything in
+        trash/ that the app did not put there is left alone."""
+        if not days or not os.path.isdir(self.trash):
+            return []
+        limit = ((now or time.time()) - days * 86400) * 1000
+        for d in os.listdir(self.trash):  # what a stopped server left half removed
+            if d.startswith("purge-") and self._trash_name(d[6:]):
+                shutil.rmtree(os.path.join(self.trash, d))
+        gone = []
+        for tid in sorted(os.listdir(self.trash)):
+            if not self._trash_name(tid) or int(tid[:13]) >= limit:
+                continue
+            doomed = os.path.join(self.trash, f"purge-{tid}")
+            with self.lock:  # renamed first: from here it can't be restored, so never half of one is
+                try:
+                    os.rename(os.path.join(self.trash, tid), doomed)
+                except FileNotFoundError:  # restored just now
+                    continue
+            shutil.rmtree(doomed)
+            gone.append(tid)
+        return gone
+
     # -- exports for the slicer ---------------------------------------------
     def add_export(self, filename, data):
         fn = safe_filename(filename)
@@ -614,6 +641,24 @@ def convert_stl(url, data, stem, repair, scale, timeout=CONVERT_TIMEOUT):
     if not isinstance(report, dict) or not report.get("ok") or sorted(report.get("files") or []) != sorted(files):
         raise ConverterError("the converter's files and report disagree")
     return 200, report, files
+
+
+def trash_days_from(env):
+    """FC_VIEWER_TRASH_DAYS: whole days, 0 to keep deleted models for ever; exits on anything else"""
+    v = (env.get("FC_VIEWER_TRASH_DAYS") or str(TRASH_DAYS)).strip()
+    if not re.fullmatch(r"[0-9]{1,5}", v):
+        raise SystemExit(f"FC_VIEWER_TRASH_DAYS must be a whole number of days (0: keep for ever), got {v!r}")
+    return int(v)
+
+
+def keep_purging(store, days):
+    while True:
+        try:
+            for tid in store.purge_trash(days):
+                print(f"trash: removed {tid}, deleted more than {days} days ago", flush=True)
+        except Exception as e:  # a disk error: say so and try again next time
+            print(f"trash: could not remove old models: {e}", flush=True)
+        time.sleep(TRASH_CHECK)
 
 
 def mode_from(env):
@@ -931,7 +976,7 @@ class Handler(BaseHTTPRequestHandler):
                 t = self.server.themes.get(parts[2])
                 return self.send_json(t) if t else self.error(404, "no such theme")
             if parts == ["api", "trash"] and not pub:
-                return self.send_json({"trash": self.store.trashed()})
+                return self.send_json({"trash": self.store.trashed(), "days": self.server.trash_days})
             if parts == ["healthz"]:
                 os.listdir(self.store.root)
                 return self.send_json({"ok": True})
@@ -1071,10 +1116,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, str(e))
 
 
-def make_server(addr, data_dir, public_url=None, public=False, converter_url=None):
+def make_server(addr, data_dir, public_url=None, public=False, converter_url=None, trash_days=TRASH_DAYS):
     httpd = ThreadingHTTPServer(addr, Handler)
     httpd.public_url = public_url
     httpd.public = public
+    httpd.trash_days = trash_days
     httpd.converter_url = None if public else converter_url  # the public mode never converts (#44)
     httpd.solid_lock = threading.Lock()
     httpd.store = Store(data_dir, read_only=public)
@@ -1097,11 +1143,14 @@ def main():
     a = ap.parse_args()
     public_url = public_url_from({"FC_VIEWER_PUBLIC_URL": a.public_url} if a.public_url else os.environ)
     converter_url = converter_url_from({"FC_VIEWER_CONVERTER_URL": a.converter_url} if a.converter_url else os.environ)
+    trash_days = trash_days_from(os.environ)
     for d in map(vendor_dir, VENDOR):
         if not os.path.isdir(d):
             raise SystemExit(f"missing {d}: run `npm ci --ignore-scripts` first")
-    httpd = make_server((a.host, a.port), a.data, public_url, public=a.public, converter_url=converter_url)
+    httpd = make_server((a.host, a.port), a.data, public_url, public=a.public, converter_url=converter_url, trash_days=trash_days)
     httpd.quiet = False
+    if trash_days and not a.public:
+        threading.Thread(target=keep_purging, args=(httpd.store, trash_days), daemon=True).start()
     print(f"fc-viewer: serving http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port}/  (data: {a.data}"
           f"{', public URL: ' + public_url if public_url else ''}{', PUBLIC READ-ONLY MODE' if a.public else ''}"
           f"{', converter: ' + converter_url if converter_url and not a.public else ''})", flush=True)
