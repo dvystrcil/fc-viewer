@@ -6,6 +6,7 @@ import { loadModel, exportMeshes } from './lib/loader.js';
 import { partKeys, signature, diffParts } from './lib/compare.js';
 import { slicerUrl, exportFilename, toBinaryStl, EXPORT_TESSELLATION } from './lib/slicer.js';
 import { BUILTIN, THEME_VARS, parseThemeText, vscodeToTheme } from './lib/theme.js';
+import { filterModels, homeHash, paginate, parseHome, revisionUrl } from './lib/register.js';
 import { importFromOpenVsx, loadTheme, parseRef, preselect } from './lib/vsix.js';
 import { IDENTITY, rotate90, layFaceDown, isIdentity, validOrientation } from './lib/orient.js';
 import { KEYS, VIEWS, NAV_SCALE, pickCube, drawNavCube } from './lib/navcube.js';
@@ -32,6 +33,7 @@ const h = (tag, attrs = {}, ...kids) => {
 // instead, which drops null / undefined / false as h() does (fc-viewer#31; test/dom.test.mjs keeps it so).
 const fill = (el, ...kids) => el.replaceChildren(...kids.flat().filter((c) => c !== null && c !== undefined && c !== false));
 const ICON = {
+  trash: '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9M6.7 7v4M9.3 7v4"/></svg>',
   eye: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 8s2.6-4.5 7-4.5S15 8 15 8s-2.6 4.5-7 4.5S1 8 1 8z"/><circle cx="8" cy="8" r="2"/></svg>',
   eyeOff: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 8s2.6-4.5 7-4.5S15 8 15 8s-2.6 4.5-7 4.5S1 8 1 8z" opacity=".45"/><path d="M2 14L14 2"/></svg>',
   iso: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="1.6" fill="currentColor"/></svg>',
@@ -52,6 +54,7 @@ function toast(msg, ms = 4500) {
   const t = h('div', { class: 'toast', html: msg });
   document.body.append(t);
   if (ms) setTimeout(() => t.remove(), ms);
+  return t;
 }
 
 // the server's mode: "public" (server.py --public) serves chosen revisions read-only, so the UI
@@ -214,7 +217,7 @@ function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&a
 window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (themeChoice() === 'auto') applyTheme(); else renderThemeCtl(); });
 
 // ---- routing ----------------------------------------------------------------
-// #/                         register of names
+// #/[?q=<search>&p=<page>]   register of names
 // #/m/<name>[/<rev>]         one revision
 // #/m/<name>/<a>..<b>[?side|overlay]  compare
 let current = null;
@@ -222,7 +225,7 @@ let current = null;
 function parseHash() {
   const [path, q] = location.hash.replace(/^#/, '').split('?');
   const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
-  if (parts[0] !== 'm' || !parts[1]) return { page: 'home' };
+  if (parts[0] !== 'm' || !parts[1]) return { page: 'home', ...parseHome(q) };
   const r = parts[2] || 'latest';
   const m = /^(\d+)\.\.(\d+)$/.exec(r);
   if (m) return { page: 'model', name: parts[1], a: +m[1], b: +m[2], mode: q === 'overlay' ? 'overlay' : 'side' };
@@ -234,7 +237,8 @@ const modelHash = (name, rev) => `#/m/${encodeURIComponent(name)}/${rev}`;
 
 async function route() {
   const r = parseHash();
-  if (r.page === 'home') { current?.destroy?.(); current = null; return renderHome(); }
+  document.querySelectorAll('dialog.dlg').forEach((d) => d.close());
+  if (r.page === 'home') { current?.destroy?.(); current = null; return renderHome(r); }
   if (!(current instanceof ModelPage) || current.name !== r.name) {
     current?.destroy?.();
     current = new ModelPage(r.name);
@@ -243,46 +247,141 @@ async function route() {
 }
 
 // ---- home -------------------------------------------------------------------
-async function renderHome() {
+async function renderHome({ q, n }) {
   document.title = 'fc-viewer';
   fill($('#crumbs'), h('h1', {}, 'Models'));
   fill($('#bar-right'));
-  const app = $('#app');
+  const state = { q, n };
+  let models = [], trash = [];
+  const search = h('input', { type: 'search', class: 'home-search', placeholder: 'Search models', 'aria-label': 'Search models', value: q });
+  const tools = h('div', { class: 'home-tools' });
+  const list = h('div', { class: 'home-list' });
   const page = h('div', { class: 'home' },
     h('h2', {}, 'Models'),
     h('p', { class: 'lede' }, PUBLIC ? 'Open a model to inspect the assembly, or compare two of its revisions.'
-      : 'Every push of a name is its next revision. Open one to inspect the assembly, or compare two revisions.'));
-  fill(app, page);
-  let models = [];
-  try { models = (await api('/api/models')).models; } catch (e) { page.append(h('p', { class: 'err' }, e.message)); }
-  if (!models.length) page.append(h('p', { class: 'empty' }, PUBLIC ? 'Nothing is shared here yet.' : 'No models yet. Push one below or with curl.'));
-  else {
-    page.append(h('table', { class: 'register' },
-      h('thead', {}, h('tr', {}, ['', 'Name', 'Rev', 'Latest change', 'Pushed', 'Type'].map((t) => h('th', {}, t)))),
-      h('tbody', {}, models.map((m, i) => h('tr', { class: 'row', style: `animation-delay:${i * 40}ms`, onclick: () => go(modelHash(m.name, 'latest')) },
-        h('td', { class: 'thumb' }, m.thumbnail
-          ? h('img', { src: m.thumbnail, alt: '', loading: 'lazy', width: 72, height: 72, onerror: (e) => e.target.replaceWith(h('span', { class: 'nothumb' })) })
-          : h('span', { class: 'nothumb', title: 'no thumbnail yet: open it once' })),
-        h('td', { class: 'name' }, m.name, m.public ? h('span', { class: 'pubtag', title: `${m.public} revision${m.public > 1 ? 's' : ''} shared by the public server` }, `public ${m.public}`) : null),
-        h('td', { class: 'mono' }, `r${m.latest.rev}`),
-        h('td', { class: 'msg' }, m.latest.message || h('span', { class: 'mono' }, m.latest.filename)),
-        h('td', { class: 'mono', title: fmtDate(m.latest.created) }, ago(m.latest.created)),
-        h('td', {}, h('span', { class: 'ext' }, m.latest.ext)))))));
+      : 'Every push of a name is its next revision. Open one to inspect the assembly, or compare two revisions.'),
+    tools, list);
+  fill($('#app'), page);
+
+  const draw = () => {
+    const pg = paginate(filterModels(models, state.q), state.n);
+    state.n = pg.page;
+    const hash = homeHash(state);
+    if (page.isConnected && location.hash !== hash && parseHash().page === 'home') history.replaceState(null, '', hash);
+    const turn = (to) => { state.n = to; draw(); page.scrollTo(0, 0); };
+    fill(list,
+      pg.total ? registerTable(pg.items, remove)
+        : h('p', { class: 'empty' }, models.length ? 'No model matches.' : PUBLIC ? 'Nothing is shared here yet.' : 'No models yet. Push one with the button above, or with curl.'),
+      pg.pages > 1 ? h('nav', { class: 'pager', 'aria-label': 'Pages' },
+        h('button', { class: 'btn', disabled: pg.page === 1, onclick: () => turn(pg.page - 1) }, '‹ Previous'),
+        h('span', { class: 'mono' }, `${pg.from}–${pg.to} of ${pg.total}`),
+        h('button', { class: 'btn', disabled: pg.page === pg.pages, onclick: () => turn(pg.page + 1) }, 'Next ›')) : null);
+  };
+  const load = async () => {
+    [models, trash] = await Promise.all([api('/api/models').then((r) => r.models), PUBLIC ? [] : api('/api/trash').then((r) => r.trash)]);
+    fill(tools, search,
+      trash.length ? h('button', { class: 'btn ghost', onclick: () => trashDialog(trash, load) }, `Trash (${trash.length})`) : null,
+      PUBLIC ? null : h('button', { class: 'btn primary', onclick: () => pushDialog(models) }, 'Push a revision'));
+    draw();
+  };
+  const remove = PUBLIC ? null : (m) => deleteDialog(m, load);
+
+  search.addEventListener('input', () => { state.q = search.value; state.n = 1; draw(); });
+  if (!PUBLIC) {  // a file dropped anywhere on the page opens the push dialog with it
+    const isFile = (e) => e.dataTransfer?.types?.includes('Files');
+    page.addEventListener('dragover', (e) => { if (isFile(e)) { e.preventDefault(); page.classList.add('drag'); } });
+    page.addEventListener('dragleave', (e) => { if (!page.contains(e.relatedTarget)) page.classList.remove('drag'); });
+    page.addEventListener('drop', (e) => {
+      if (!isFile(e)) return;
+      e.preventDefault(); page.classList.remove('drag');
+      if (e.dataTransfer.files[0]) pushDialog(models, e.dataTransfer.files);
+    });
   }
-  if (!PUBLIC) page.append(pushForm(models));
+  try { await load(); } catch (e) { fill(list, h('p', { class: 'err' }, e.message)); }
 }
 
-function pushForm(models) {
+// remove: (model) => ..., or null for no delete buttons
+function registerTable(models, remove) {
+  return h('table', { class: 'register' },
+    h('thead', {}, h('tr', {}, ['', 'Name', 'Rev', 'Latest change', 'Pushed', 'Type', ...(remove ? [''] : [])].map((t) => h('th', {}, t)))),
+    h('tbody', {}, models.map((m) => h('tr', { class: 'row', onclick: () => go(modelHash(m.name, 'latest')) },
+      h('td', { class: 'thumb' }, m.thumbnail
+        ? h('img', { src: `${m.thumbnail}?v=${m.latest.sha256}`, alt: '', loading: 'lazy', width: 72, height: 72, onerror: (e) => e.target.replaceWith(h('span', { class: 'nothumb' })) })
+        : h('span', { class: 'nothumb', title: 'no thumbnail yet: open it once' })),
+      h('td', { class: 'name' }, m.name, m.public ? h('span', { class: 'pubtag', title: `${m.public} revision${m.public > 1 ? 's' : ''} shared by the public server` }, `public ${m.public}`) : null),
+      h('td', { class: 'mono' }, `r${m.latest.rev}`),
+      h('td', { class: 'msg' }, m.latest.message || h('span', { class: 'mono' }, m.latest.filename)),
+      h('td', { class: 'mono', title: fmtDate(m.latest.created) }, ago(m.latest.created)),
+      h('td', {}, h('span', { class: 'ext' }, m.latest.ext)),
+      remove ? h('td', { class: 'del' }, h('button', { class: 'btn ghost', title: `Delete ${m.name}…`, 'aria-label': `Delete ${m.name}`,
+        html: ICON.trash, onclick: (e) => { e.stopPropagation(); remove(m); } })) : null))));
+}
+
+// a modal that removes itself when it closes
+function openDialog(cls, ...kids) {
+  const dlg = h('dialog', { class: `dlg ${cls}` }, ...kids);
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+  return dlg;
+}
+
+async function restoreModel(id) {
+  return (await api(`/api/trash/${encodeURIComponent(id)}/restore`, { method: 'POST' })).restored;
+}
+
+function deleteDialog(m, reload) {
+  const status = h('div', { class: 'dlg-status' });
+  const ok = h('button', { class: 'btn primary', onclick: async () => {
+    ok.disabled = true;
+    try {
+      const { id } = await api(`/api/models/${encodeURIComponent(m.name)}`, { method: 'DELETE' });
+      dlg.close();
+      await reload();
+      toast(`“${escapeHtml(m.name)}” is in the trash. `, 10000).append(h('button', { class: 'btn ghost', onclick: async (e) => {
+        e.target.disabled = true;
+        try { toast(`“${escapeHtml(await restoreModel(id))}” is back`); await reload(); } catch (err) { toast('Undo failed: ' + escapeHtml(err.message)); }
+      } }, 'Undo'));
+    } catch (err) { status.textContent = 'Delete failed: ' + err.message; ok.disabled = false; }
+  } }, 'Move to trash');
+  const cancel = h('button', { class: 'btn ghost', onclick: () => dlg.close() }, 'Cancel');
+  const dlg = openDialog('delete-dlg', h('h3', {}, `Delete “${m.name}”?`),
+    h('p', {}, m.revisions === 1 ? 'Its 1 revision goes to the trash.' : `All ${m.revisions} revisions go to the trash.`, ' You can restore it from there.'),
+    m.public ? h('p', { class: 'warn' }, 'It is shared: it also disappears from the public page.') : null,
+    status, h('div', { class: 'dlg-btns' }, cancel, ok));
+  cancel.focus();
+}
+
+function trashDialog(trash, reload) {
+  const status = h('div', { class: 'dlg-status' });
+  const dlg = openDialog('trash-dlg', h('h3', {}, 'Trash'),
+    h('ul', { class: 'trash-list' }, trash.map((t) => h('li', {},
+      h('b', {}, t.name), h('span', { class: 'mono', title: fmtDate(t.deleted) }, `r${t.latest.rev} · deleted ${ago(t.deleted)}`),
+      h('button', { class: 'btn', onclick: async (e) => {
+        e.target.disabled = true;
+        try { const name = await restoreModel(t.id); dlg.close(); toast(`“${escapeHtml(name)}” is back`); await reload(); }
+        catch (err) { status.textContent = `“${t.name}”: ${err.message}`; e.target.disabled = false; }
+      } }, 'Restore')))),
+    status, h('div', { class: 'dlg-btns' }, h('button', { class: 'btn ghost', onclick: () => dlg.close() }, 'Close')));
+}
+
+function pushDialog(models, files) {
+  const dlg = openDialog('push-dlg', pushForm(models, files, () => dlg.close()));
+}
+
+function pushForm(models, files, close) {
   const name = h('input', { name: 'name', list: 'names', placeholder: 'demo-assembly', required: true });
   const file = h('input', { type: 'file', name: 'file', accept: '.step,.stp,.fcstd,.FCStd,.iges,.igs,.brep,.brp,.stl,.zip', required: true });
   const msg = h('input', { name: 'message', placeholder: 'what changed' });
+  const status = h('div', { class: 'dlg-status' });
+  const send = h('button', { class: 'btn primary', type: 'submit' }, 'Push');
   const form = h('form', { class: 'push' },
     h('h3', {}, 'Push a revision'),
     h('label', {}, 'name', name, h('datalist', { id: 'names' }, models.map((m) => h('option', { value: m.name })))),
     h('label', {}, 'file', file),
     h('label', {}, 'message', msg),
-    h('button', { class: 'btn primary', type: 'submit' }, 'Push'),
-    h('div', { class: 'hint', html: `or drop a file here · from a script: <code>curl --data-binary @part.step "${location.origin}/api/models/&lt;name&gt;?filename=part.step&amp;message=..."</code>` }));
+    h('div', { class: 'hint', html: `Tip: drop a file anywhere on the Models page. From a script: <code>curl --data-binary @part.step "${location.origin}/api/models/&lt;name&gt;?filename=part.step&amp;message=..."</code>` }),
+    status, h('div', { class: 'dlg-btns' }, h('button', { class: 'btn ghost', type: 'button', onclick: close }, 'Cancel'), send));
   file.addEventListener('change', () => { if (!name.value && file.files[0]) name.value = file.files[0].name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9 ._()+-]/g, '-'); });
   form.addEventListener('dragover', (e) => { e.preventDefault(); form.classList.add('drag'); });
   form.addEventListener('dragleave', () => form.classList.remove('drag'));
@@ -294,30 +393,34 @@ function pushForm(models) {
     e.preventDefault();
     const f = file.files[0];
     const q = new URLSearchParams({ filename: f.name, message: msg.value });
+    send.disabled = true;
+    status.textContent = 'Pushing…';
     try {
       const r = await api(`/api/models/${encodeURIComponent(name.value.trim())}?${q}`, { method: 'POST', body: f });
+      close();
       toast(r.unchanged ? `identical to r${r.rev}: nothing new stored` : `stored as r${r.rev}`);
       go(modelHash(name.value.trim(), r.rev));
-    } catch (err) { toast('push failed: ' + err.message); }
+    } catch (err) { status.textContent = 'Push failed: ' + err.message; send.disabled = false; }
   });
+  if (files) { file.files = files; file.dispatchEvent(new Event('change')); }
   return form;
 }
 
 // ---- model page ---------------------------------------------------------------
-const modelCache = new Map(); // "name/rev" -> Promise<model>
+const modelCache = new Map(); // "name/rev/sha256" -> Promise<model>
 
 function getModel(name, rec, onProgress) {
-  const k = `${name}/${rec.rev}`;
+  const k = `${name}/${rec.rev}/${rec.sha256}`;
   if (!modelCache.has(k)) {
     const p = (async () => {
       const t0 = performance.now();
-      const r = await fetch(`/api/models/${encodeURIComponent(name)}/${rec.rev}`);
+      const r = await fetch(revisionUrl(name, rec));
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const bytes = new Uint8Array(await r.arrayBuffer());
       const model = await loadModel(bytes, rec.ext, onProgress);
       model.rev = rec.rev; model.rec = rec; model.name = name;
       model.loadMs = Math.round(performance.now() - t0);
-      console.info(`loaded ${k} in ${model.loadMs} ms`);
+      console.info(`loaded ${name}/${rec.rev} in ${model.loadMs} ms`);
       return model;
     })();
     p.catch(() => modelCache.delete(k));
