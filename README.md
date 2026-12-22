@@ -589,6 +589,8 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
   by digest, `npm ci --ignore-scripts`, a numeric non-root user, `/data`, the health check.
 - `test/vsix.test.mjs`: theme import from URL, with the network mocked (hosts, redirects,
   timeouts, cancelling, size caps, forged zip headers, include loops, `../` escapes).
+- `test/test_version.py`: the version in `/api/config` and the top bar comes from `package.json`,
+  and the image has that file.
 - `test/test_themes.py`: saving, listing and deleting imported themes, and what is refused.
 - `tools/check-solid.mjs` + `tools/check_solid_fc.py`: Make solid end to end in a headless
   browser against a running fc-viewer and fc-convert (upload, convert, download both files,

@@ -96,7 +96,7 @@ class Flags(Base):
         self.assertEqual(self.lan.json("GET", "/api/models/bracket/meta")[1], {})
 
     def test_mode_is_private_on_the_lan_server(self):
-        self.assertEqual(self.lan.json("GET", "/api/config")[1], {"mode": "private", "converter": False})
+        self.assertEqual(self.lan.json("GET", "/api/config")[1], {"mode": "private", "converter": False, "version": server.VERSION})
 
 
 class PublicMode(Base):

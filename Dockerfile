@@ -41,7 +41,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     FC_VIEWER_DATA=/data
 WORKDIR /app
 COPY --from=vendor /src/node_modules ./node_modules
-COPY server.py docker-entrypoint.sh ./
+# package.json: the server reads its version from it
+COPY server.py docker-entrypoint.sh package.json ./
 COPY web ./web
 COPY tools/seed.py ./tools/seed.py
 COPY examples ./examples
