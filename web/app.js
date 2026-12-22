@@ -6,7 +6,7 @@ import { loadModel, exportMeshes } from './lib/loader.js';
 import { partKeys, signature, diffParts } from './lib/compare.js';
 import { slicerUrl, exportFilename, toBinaryStl, EXPORT_TESSELLATION } from './lib/slicer.js';
 import { BUILTIN, THEME_VARS, parseThemeText, vscodeToTheme } from './lib/theme.js';
-import { filterModels, homeHash, paginate, parseHome, revisionUrl } from './lib/register.js';
+import { filterModels, homeHash, keptFor, paginate, parseHome, revisionUrl } from './lib/register.js';
 import { importFromOpenVsx, loadTheme, parseRef, preselect } from './lib/vsix.js';
 import { IDENTITY, rotate90, layFaceDown, isIdentity, validOrientation } from './lib/orient.js';
 import { KEYS, VIEWS, NAV_SCALE, pickCube, drawNavCube } from './lib/navcube.js';
@@ -256,7 +256,7 @@ async function renderHome({ q, n }) {
   fill($('#crumbs'), h('h1', {}, 'Models'));
   fill($('#bar-right'));
   const state = { q, n };
-  let { models, trash } = known || { models: [], trash: [] };
+  let { models, trash, days } = known || { models: [], trash: [], days: 0 };  // days: how long the trash keeps a model, 0 = for ever
   const search = h('input', { type: 'search', class: 'home-search', placeholder: 'Search models', 'aria-label': 'Search models', value: q });
   const buttons = h('div', { class: 'home-buttons' });
   const list = h('div', { class: 'home-list' });
@@ -284,26 +284,26 @@ async function renderHome({ q, n }) {
   const show = (now) => {
     if (JSON.stringify(now) === JSON.stringify(known) && list.childElementCount) return;  // nothing new: leave the rows alone
     known = now;
-    ({ models, trash } = now);
+    ({ models, trash, days } = now);
     if (!page.isConnected) return;
     fill(buttons,  // not the search box: a refresh must not take the cursor out of it
-      trash.length ? h('button', { class: 'btn ghost', onclick: () => trashDialog(trash, restored) }, `Trash (${trash.length})`) : null,
+      trash.length ? h('button', { class: 'btn ghost', onclick: () => trashDialog(trash, days, restored) }, `Trash (${trash.length})`) : null,
       PUBLIC ? null : h('button', { class: 'btn primary', onclick: () => pushDialog(models) }, 'Push a revision'));
     draw();
   };
   const load = async () => {
     const asked = changes;
-    const [m, t] = await Promise.all([api('/api/models').then((r) => r.models), PUBLIC ? [] : api('/api/trash').then((r) => r.trash)]);
-    if (asked === changes) show({ models: m, trash: t });
+    const [m, t] = await Promise.all([api('/api/models').then((r) => r.models), PUBLIC ? { trash: [], days: 0 } : api('/api/trash')]);
+    if (asked === changes) show({ models: m, ...t });
   };
   // after a change: show it now, then ask the server for the real list
   const changed = (now) => { changes++; show(now); return load().catch((e) => toast(escapeHtml(e.message))); };
   const deleted = (m, id) => changed({ models: models.filter((x) => x.name !== m.name),
-    trash: [{ id, name: m.name, deleted: Date.now() / 1000, revisions: m.revisions, latest: m.latest, was: m }, ...trash] });
+    trash: [{ id, name: m.name, deleted: Date.now() / 1000, revisions: m.revisions, latest: m.latest, was: m }, ...trash], days });
   // a model deleted in this visit is known (was), so it can be shown at once; any other appears with the new list
   const restored = (t) => changed({ models: t.was ? [...models, t.was].sort((a, b) => b.latest.created - a.latest.created) : models,
-    trash: trash.filter((x) => x.id !== t.id) });
-  const remove = PUBLIC ? null : (m) => deleteDialog(m, deleted, restored);
+    trash: trash.filter((x) => x.id !== t.id), days });
+  const remove = PUBLIC ? null : (m) => deleteDialog(m, days, deleted, restored);
 
   search.addEventListener('input', () => { state.q = search.value; state.n = 1; draw(); });
   if (!PUBLIC) {  // a file dropped anywhere on the page opens the push dialog with it
@@ -354,7 +354,7 @@ async function restoreModel(id) {
   return (await api(`/api/trash/${encodeURIComponent(id)}/restore`, { method: 'POST' })).restored;
 }
 
-function deleteDialog(m, deleted, restored) {
+function deleteDialog(m, days, deleted, restored) {
   const status = h('div', { class: 'dlg-status' });
   const ok = h('button', { class: 'btn primary', onclick: async () => {
     ok.disabled = true;
@@ -370,17 +370,17 @@ function deleteDialog(m, deleted, restored) {
   } }, 'Move to trash');
   const cancel = h('button', { class: 'btn ghost', onclick: () => dlg.close() }, 'Cancel');
   const dlg = openDialog('delete-dlg', h('h3', {}, `Delete “${m.name}”?`),
-    h('p', {}, m.revisions === 1 ? 'Its 1 revision goes to the trash.' : `All ${m.revisions} revisions go to the trash.`, ' You can restore it from there.'),
+    h('p', {}, m.revisions === 1 ? 'Its 1 revision goes to the trash.' : `All ${m.revisions} revisions go to the trash.`, days ? ` You can restore it from there for ${days} day${days === 1 ? '' : 's'}. Then it is removed for good.` : ' You can restore it from there.'),
     m.public ? h('p', { class: 'warn' }, 'It is shared: it also disappears from the public page.') : null,
     status, h('div', { class: 'dlg-btns' }, cancel, ok));
   cancel.focus();
 }
 
-function trashDialog(trash, restored) {
+function trashDialog(trash, days, restored) {
   const status = h('div', { class: 'dlg-status' });
   const dlg = openDialog('trash-dlg', h('h3', {}, 'Trash'),
     h('ul', { class: 'trash-list' }, trash.map((t) => h('li', {},
-      h('b', {}, t.name), h('span', { class: 'mono', title: fmtDate(t.deleted) }, `r${t.latest.rev} · deleted ${ago(t.deleted)}`),
+      h('b', {}, t.name), h('span', { class: 'mono', title: fmtDate(t.deleted) }, [`r${t.latest.rev}`, `deleted ${ago(t.deleted)}`, keptFor(t.deleted, days)].filter(Boolean).join(' · ')),
       h('button', { class: 'btn', onclick: async (e) => {
         e.target.disabled = true;
         try { const name = await restoreModel(t.id); dlg.close(); toast(`“${escapeHtml(name)}” is back`); restored(t); }

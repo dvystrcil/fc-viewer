@@ -83,6 +83,7 @@ Settings are environment variables:
 | `FC_VIEWER_PORT` | `8642` | port |
 | `FC_VIEWER_DATA` | `/data` | the store, thumbnails, imported themes and slicer exports |
 | `FC_VIEWER_PUBLIC_URL` | unset | the URL browsers use, e.g. `https://cad.example` |
+| `FC_VIEWER_TRASH_DAYS` | `90` | days until a deleted model is removed for good (`0`: never) |
 | `FC_VIEWER_MODE` | `private` | `public`: the read-only public mode (see [Sharing revisions publicly](#sharing-revisions-publicly-read-only-mode)) |
 | `FC_VIEWER_CONVERTER_URL` | unset | an [fc-convert](https://github.com/dvystrcil/fc-convert) service, e.g. `http://fc-convert:8645`: turns on [Make solid](#make-solid-stl-to-freecad-and-step) (`--converter-url`) |
 
@@ -407,8 +408,9 @@ the page number are in the address, so Back from a model returns to them.
 The bin at the end of a row deletes that model, after a confirmation: its whole directory
 moves to `data/trash/<ms since 1970>-<name>/`, and a shared model leaves the public page at
 once. **Undo**, or **Trash** beside the search, puts it back, unless another model has taken
-the name. Nothing empties the trash: to free the space, remove directories from `data/trash/`
-by hand.
+the name. **90 days after it was deleted, a model is removed for good** and its space is freed;
+**Trash** shows how long each one has left. `FC_VIEWER_TRASH_DAYS` sets another number of days,
+and `0` keeps deleted models for ever. The server looks when it starts and every 6 hours.
 
 ## Pushing a revision from a script
 

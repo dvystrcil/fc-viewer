@@ -63,7 +63,7 @@ class Trash(unittest.TestCase):
         self.assertEqual((st, back), (200, {"restored": "my part"}))
         self.assertEqual(self.call("GET", "/api/models/my%20part")[1], before)
         self.assertEqual(self.call("GET", "/api/models/my%20part/1")[1], STEP)
-        self.assertEqual(self.call("GET", "/api/trash")[1], {"trash": []})
+        self.assertEqual(self.call("GET", "/api/trash")[1]["trash"], [])
 
     def test_a_name_can_be_reused_and_deleted_again(self):
         self.push("part")
@@ -100,6 +100,61 @@ class Trash(unittest.TestCase):
         self.assertEqual(self.call("POST", f"/api/trash/{tid}/restore", b"", base=pub)[0], 405)
         self.assertEqual(self.call("GET", "/api/trash", base=pub)[0], 404)
         self.assertEqual(self.names(), ["part"])
+
+    # -- removal after FC_VIEWER_TRASH_DAYS ---------------------------------------
+    def age(self, tid, days):
+        """make a trashed model look deleted that many days ago; its new id"""
+        t = os.path.join(self.tmp.name, "trash")
+        new = f"{int(tid[:13]) - round(days * 86400000)}{tid[13:]}"
+        os.rename(os.path.join(t, tid), os.path.join(t, new))
+        return new
+
+    def trash(self, name, days=0):
+        self.push(name)
+        tid = self.call("DELETE", f"/api/models/{name}")[1]["id"]
+        return self.age(tid, days) if days else tid
+
+    def test_only_models_past_the_limit_are_removed(self):
+        store = server.Store(self.tmp.name)
+        old, edge, new = self.trash("old", 90.01), self.trash("edge", 89.99), self.trash("new")
+        self.push("live")
+        t = os.path.join(self.tmp.name, "trash")
+        os.makedirs(os.path.join(t, "my-notes"))  # not made by the app: never touched
+        self.assertEqual(store.purge_trash(90), [old])
+        self.assertEqual(sorted(os.listdir(t)), sorted([edge, new, "my-notes"]))
+        self.assertEqual(self.names(), ["live"])
+        self.assertEqual(store.purge_trash(90), [])
+        self.assertEqual(self.call("POST", f"/api/trash/{edge}/restore", b"")[0], 200)
+        self.assertEqual(self.call("GET", "/api/models/edge/1")[1], STEP)
+
+    def test_age_counts_from_the_deletion_not_from_the_file_dates(self):
+        tid = self.trash("part")
+        os.utime(os.path.join(self.tmp.name, "trash", tid), (0, 0))
+        self.assertEqual(server.Store(self.tmp.name).purge_trash(90), [])
+
+    def test_zero_days_keeps_everything_and_an_interrupted_removal_is_finished(self):
+        store = server.Store(self.tmp.name)
+        old = self.trash("old", 5000)
+        self.assertEqual(store.purge_trash(0), [])
+        self.assertEqual([i["id"] for i in self.call("GET", "/api/trash")[1]["trash"]], [old])
+        t = os.path.join(self.tmp.name, "trash")
+        os.makedirs(os.path.join(t, f"purge-{old}", "x"))  # the server stopped half way through one
+        self.assertEqual(store.purge_trash(90), [old])
+        self.assertEqual(os.listdir(t), [])
+
+    def test_no_trash_yet(self):
+        self.assertEqual(server.Store(self.tmp.name).purge_trash(90), [])
+
+    def test_the_api_says_how_long_models_are_kept(self):
+        self.assertEqual(self.call("GET", "/api/trash")[1]["days"], 90)
+        self.assertEqual(self.call("GET", "/api/trash", base=self.start(trash_days=0))[1]["days"], 0)
+
+    def test_the_setting(self):
+        for v, want in ((None, 90), ("", 90), ("0", 0), (" 30 ", 30)):
+            self.assertEqual(server.trash_days_from({} if v is None else {"FC_VIEWER_TRASH_DAYS": v}), want)
+        for bad in ("9O", "-1", "1.5", "never"):
+            with self.assertRaises(SystemExit):
+                server.trash_days_from({"FC_VIEWER_TRASH_DAYS": bad})
 
 
 if __name__ == "__main__":

@@ -34,3 +34,10 @@ export function parseHome(query) {
 // Browsers keep a revision's file for a year. A name can be deleted and pushed again, so its r1 is not
 // always the same file: the content hash in the URL keeps the old one from being shown for the new.
 export const revisionUrl = (name, rec) => `/api/models/${encodeURIComponent(name)}/${rec.rev}?v=${rec.sha256}`;
+
+// how long a deleted model stays in the trash (days: the server's limit, 0 = for ever; times in seconds)
+export function keptFor(deleted, days, now = Date.now() / 1000) {
+  if (!days) return '';
+  const left = Math.ceil(days - (now - deleted) / 86400);
+  return left > 1 ? `removed in ${left} days` : 'removed within a day';
+}
