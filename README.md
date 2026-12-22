@@ -43,8 +43,8 @@ looks like: the read-only mode below, showing the revisions shared from my own f
 the port and `--data DIR` to put the store somewhere else.
 
 The store is `data/` (gitignored): `data/store/<name>/<n>.<ext>` plus `revisions.json`.
-Push a file from the form on the home page, drop one on it, or seed revisions from files
-you already have. Each file becomes the next revision, in the order given:
+Push a file with **Push a revision** on the Models page, drop one anywhere on that page, or
+seed revisions from files you already have. Each file becomes the next revision, in the order given:
 
 ```sh
 python3 tools/seed.py demo-assembly examples/demo-assembly-r1.FCStd examples/demo-assembly-r2.FCStd
@@ -398,6 +398,18 @@ orientation, and posts it to the server (`data/store/<name>/<rev>.thumb.png`). U
 the model list uses the `thumbnails/Thumbnail.png` that FreeCAD saves inside most `.FCStd`
 files. A STEP file has no thumbnail until it is opened once.
 
+### Finding and deleting models
+
+The Models page shows 15 models at a time, the newest push first. **Search models** matches
+every word you type against the name, the latest message and the file name. The search and
+the page number are in the address, so Back from a model returns to them.
+
+The bin at the end of a row deletes that model, after a confirmation: its whole directory
+moves to `data/trash/<ms since 1970>-<name>/`, and a shared model leaves the public page at
+once. **Undo**, or **Trash** beside the search, puts it back, unless another model has taken
+the name. Nothing empties the trash: to free the space, remove directories from `data/trash/`
+by hand.
+
 ## Pushing a revision from a script
 
 ```sh
@@ -422,6 +434,8 @@ API: `GET /api/models`, `GET /api/models/<name>` (revisions, each with
 `POST|PUT /api/models/<name>`, `GET|POST /api/models/<name>/<rev>/thumbnail` (PNG only,
 512 KiB at most), `GET|PUT /api/models/<name>/meta` (`{"orientation": [x, y, z, w]}`, a unit
 quaternion; `null` clears it), `POST /api/exports?filename=<f>.stl` and `GET /export/<token>/<file>`.
+`DELETE /api/models/<name>` moves a model to the trash, `GET /api/trash` lists it and
+`POST /api/trash/<id>/restore` puts it back (409 if the name is taken).
 Themes: `POST /api/themes` with `{"extension": "publisher.extension", "label", "name", "type":
 "light"|"dark", "colors": {…}}` stores a theme (201). Also `GET /api/themes`, and `GET|DELETE /api/themes/<id>`.
 
@@ -591,6 +605,8 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
   timeouts, cancelling, size caps, forged zip headers, include loops, `../` escapes).
 - `test/test_version.py`: the version in `/api/config` and the top bar comes from `package.json`,
   and the image has that file.
+- `test/register.test.mjs` and `test/test_trash.py`: the Models page's search and paging, and
+  deleting and restoring a model.
 - `test/test_themes.py`: saving, listing and deleting imported themes, and what is refused.
 - `tools/check-solid.mjs` + `tools/check_solid_fc.py`: Make solid end to end in a headless
   browser against a running fc-viewer and fc-convert (upload, convert, download both files,
@@ -640,7 +656,7 @@ A release is by hand (fc-viewer has no release workflow of its own). After the f
 
 - No auth and no TLS. It is meant for a trusted LAN only. **Don't expose it to the internet**,
   not even behind a reverse proxy or a tunnel: anyone who can reach the server can push and
-  overwrite files, change a model's orientation, and add or delete themes. To share
+  delete files, change a model's orientation, and add or delete themes. To share
   chosen revisions outside, use the read-only public mode:
   [Sharing revisions publicly](#sharing-revisions-publicly-read-only-mode).
 - Theme import always takes the extension's latest version, from Open VSX only, and reads only `colors`.
@@ -653,7 +669,7 @@ A release is by hand (fc-viewer has no release workflow of its own). After the f
 - STEP parts can't be exported in their own frame (occt-import-js bakes the assembly
   placement in).
 - Very large files (100 MB+) are untested. Load time is dominated by OCCT.
-- Revisions can't be deleted or renamed from the UI. Remove `data/store/<name>/` by hand.
+- A model is deleted whole. One revision can't be deleted, and nothing can be renamed.
 - Make solid: up to 50,000 triangles, and curved sides stay faceted (see
   [Make solid](#make-solid-stl-to-freecad-and-step)).
 

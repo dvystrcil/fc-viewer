@@ -166,7 +166,7 @@ class PublicMode(Base):
                   ("POST", "/api/models/newname?filename=x.step", b"new"),
                   ("PUT", "/api/models/bracket/meta", json.dumps({"public": [1, 2, 3]}).encode()),
                   ("POST", "/api/models/bracket/1/thumbnail", PNG), ("POST", "/api/themes", b"{}"),
-                  ("DELETE", "/api/themes/x", None), ("POST", "/api/exports?filename=a.stl", b"solid")]
+                  ("DELETE", "/api/themes/x", None), ("DELETE", "/api/models/bracket", None), ("POST", "/api/exports?filename=a.stl", b"solid")]
         for method, path, body in writes:
             st, h, _ = self.pub.req(method, path, body)
             self.assertEqual(st, 405, (method, path))

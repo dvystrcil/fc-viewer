@@ -37,6 +37,10 @@ API
                                            {"public": [rev, ...]} (the revisions --public serves)
   PUT  /api/models/<name>/meta           set the keys a JSON patch names; null clears a key. Kept in meta.json,
                                            never in the files.
+  DELETE /api/models/<name>              move the whole model to <data>/trash/; returns {"id", "name"}
+  GET  /api/trash                        {"trash": [{"id", "name", "deleted", "revisions", "latest"}]}, newest first
+  POST /api/trash/<id>/restore           move it back; 409 if a model has that name now. Nothing empties the trash.
+                                           (none of these three in the public mode)
   GET  /api/config                       {"mode": "private" | "public" (--public), "converter": true | false,
                                            "version": "x.y.z" (not in the public mode)}
   POST /api/themes                       {"extension": "pub.ext", "label", "uiTheme"?, "name", "type": "light" | "dark",
@@ -246,6 +250,7 @@ class Store:
     def __init__(self, data_dir, read_only=False):
         self.root = os.path.join(data_dir, "store")
         self.exports = os.path.join(data_dir, "exports")
+        self.trash = os.path.join(data_dir, "trash")
         if read_only:  # the public mode: the store may be a read-only mount, and nothing is written
             if not os.path.isdir(self.root):
                 raise SystemExit(f"no store at {self.root}")
@@ -453,6 +458,52 @@ class Store:
                         os.remove(p)
             _atomic_write(os.path.join(self._dir(name), "meta.json"), json.dumps(m, indent=1).encode())
             return m
+
+    # -- deleting ------------------------------------------------------------------
+    # A deleted model is its directory moved, whole, to trash/<ms since 1970>-<name>.
+    def _trash_name(self, tid):
+        """the model name in a trash id, or None if it is not one"""
+        m = re.fullmatch(r"\d{13}-(.+)", tid or "")
+        return m.group(1) if m and NAME_RE.fullmatch(m.group(1)) and ".." not in m.group(1) else None
+
+    def delete(self, name):
+        """move a model to the trash; its trash id, or None if there is no such model"""
+        d = self._dir(name)
+        with self.lock:
+            if not self.revisions(name):
+                return None
+            os.makedirs(self.trash, exist_ok=True)
+            ms = int(time.time() * 1000)
+            while os.path.exists(os.path.join(self.trash, f"{ms}-{name}")):
+                ms += 1
+            os.rename(d, os.path.join(self.trash, f"{ms}-{name}"))
+            return f"{ms}-{name}"
+
+    def trashed(self):
+        out = []
+        for tid in os.listdir(self.trash) if os.path.isdir(self.trash) else []:
+            name = self._trash_name(tid)
+            if not name:
+                continue
+            try:
+                with open(os.path.join(self.trash, tid, "revisions.json")) as f:
+                    revs = json.load(f)
+                out.append({"id": tid, "name": name, "deleted": int(tid[:13]) / 1000, "revisions": len(revs), "latest": revs[-1]})
+            except (OSError, ValueError, IndexError):
+                continue
+        return sorted(out, key=lambda t: t["id"], reverse=True)
+
+    def restore(self, tid):
+        """move a model back: its name, None if it is not in the trash, False if the name is taken"""
+        name = self._trash_name(tid)
+        src = os.path.join(self.trash, tid) if name else None
+        with self.lock:
+            if not src or not os.path.isdir(src):
+                return None
+            if os.path.exists(self._dir(name)):
+                return False
+            os.rename(src, self._dir(name))
+            return name
 
     # -- exports for the slicer ---------------------------------------------
     def add_export(self, filename, data):
@@ -859,6 +910,8 @@ class Handler(BaseHTTPRequestHandler):
             if parts[:2] == ["api", "themes"] and len(parts) == 3:
                 t = self.server.themes.get(parts[2])
                 return self.send_json(t) if t else self.error(404, "no such theme")
+            if parts == ["api", "trash"] and not pub:
+                return self.send_json({"trash": self.store.trashed()})
             if parts == ["healthz"]:
                 os.listdir(self.store.root)
                 return self.send_json({"ok": True})
@@ -932,6 +985,12 @@ class Handler(BaseHTTPRequestHandler):
         _, parts, _ = self.route()
         if parts[:2] == ["api", "themes"] and len(parts) == 3 and self.server.themes.delete(parts[2]):
             return self.send_json({"deleted": parts[2]})
+        if parts[:2] == ["api", "models"] and len(parts) == 3:
+            try:
+                tid = self.store.delete(parts[2])
+            except BadRequest as e:
+                return self.error(400, str(e))
+            return self.send_json({"id": tid, "name": parts[2]}) if tid else self.error(404, "no such name")
         return self.error(404, "not found")
 
     def do_POST(self):
@@ -967,6 +1026,13 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise BadRequest("send JSON")
                 return self.send_json(self.server.themes.add(body), 201)
+            if parts[:2] == ["api", "trash"] and len(parts) == 4 and parts[3] == "restore":
+                name = self.store.restore(parts[2])
+                if name is None:
+                    return self.error(404, "not in the trash")
+                if name is False:
+                    return self.error(409, "a model with this name exists now: delete it first")
+                return self.send_json({"restored": name})
             if parts == ["api", "exports"]:
                 url = self.store.add_export(query.get("filename", "part.stl"), self.read_body())
                 base = (getattr(self.server, "public_url", None) or "").rstrip("/")
