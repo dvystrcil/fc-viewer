@@ -38,9 +38,9 @@ API
   PUT  /api/models/<name>/meta           set the keys a JSON patch names; null clears a key. Kept in meta.json,
                                            never in the files.
   GET  /api/config                       {"mode": "private" | "public" (--public), "converter": true | false}
-  POST /api/themes/import                {"url": vscodethemes / Marketplace / Open VSX URL or pub.ext, "theme"?: n}:
-                                           fetch the extension's .vsix (see themeimport.py), and either list its
-                                           themes to choose from or cache the chosen one in <data>/themes/
+  POST /api/themes                       {"extension": "pub.ext", "label", "uiTheme"?, "name", "type": "light" | "dark",
+                                           "colors": {key: "#hex"}}: save a theme in <data>/themes/. The browser fetches it
+                                           from Open VSX (web/lib/vsix.js); the server makes no request for it
   GET  /api/themes, GET|DELETE /api/themes/<id>   the cached themes (plain JSON, usable offline)
   POST /api/exports?filename=<part>.stl  park a mesh for the slicer for an hour; returns {"url": ...}
   GET  /export/<token>/<filename>        serve it (what OrcaSlicer downloads)
@@ -77,7 +77,6 @@ import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import themeimport
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ROOT, "web")
@@ -137,6 +136,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}$")
 MAX_UPLOAD = 1 << 30  # 1 GiB
 MAX_THUMB = 512 << 10  # a 256 px PNG is ~20-80 KiB
 MAX_META = 64 << 10
+MAX_THEME = 256 << 10  # a theme's colours as JSON; a full theme is ~20-60 KiB
 MAX_SOLID = 256 << 20  # the largest file accepted back from the converter
 CONVERT_TIMEOUT = 420  # seconds to wait for fc-convert (its own limit is 300 s, plus margin)
 SOLID_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(FCStd|step)$")
@@ -588,55 +588,42 @@ def parse_upload(headers, body, query):
 class Themes:
     """VS Code themes imported from an extension, cached as plain JSON in <data>/themes/<id>.json"""
     ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,150}$")
-    VSIX_TTL = 600
+    EXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}\.[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
+    KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+    COLOR_RE = re.compile(r"^#(?:[0-9A-Fa-f]{3,4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$")
 
     def __init__(self, data_dir, read_only=False):
         self.dir = os.path.join(data_dir, "themes")
         if not read_only:
             os.makedirs(self.dir, exist_ok=True)
-        self.connect = themeimport.default_connect
-        self.vsix = {}  # "pub.ext" -> (time, bytes, url): kept between "choose" and "import"
-        self.lock = threading.Lock()
 
     def _path(self, tid):
         return os.path.join(self.dir, tid + ".json") if self.ID_RE.match(tid or "") else None
 
-    def _get_vsix(self, pub, ext):
-        key, now = f"{pub}.{ext}", time.time()
-        with self.lock:
-            for k in [k for k, v in self.vsix.items() if now - v[0] > self.VSIX_TTL]:
-                del self.vsix[k]
-            hit = self.vsix.get(key)
-        if hit:
-            return hit[1], hit[2]
-        data, url = themeimport.download_vsix(pub, ext, connect=self.connect)
-        with self.lock:
-            self.vsix[key] = (now, data, url)
-        return data, url
-
-    def import_(self, body):
-        """(status, json): a list to choose from, or the cached theme"""
-        if not isinstance(body, dict) or not isinstance(body.get("url"), str):
-            raise BadRequest('give {"url": ...}')
-        try:
-            pub, ext, slug = themeimport.parse_ref(body["url"])
-            data, src = self._get_vsix(pub, ext)
-            themes = themeimport.list_themes(data)
-            index = body.get("theme")
-            if index is None:
-                pre, how = themeimport.preselect(themes, slug)
-                if len(themes) > 1:
-                    return 200, {"extension": f"{pub}.{ext}", "preselect": pre, "matched": how,
-                                 "choose": [{"index": t["index"], "label": t["label"], "uiTheme": t["uiTheme"]} for t in themes]}
-                index = 0
-            t = themeimport.load_theme(data, index)
-        except themeimport.ThemeImportError as e:
-            raise BadRequest(str(e))
-        tid = re.sub(r"[^a-z0-9]+", "-", f"{pub}.{ext}-{t['label']}".lower()).strip("-")[:150]
-        rec = {"id": tid, "name": t["name"], "type": t["type"], "colors": t["colors"],
-               "source": {"extension": f"{pub}.{ext}", "label": t["label"], "uiTheme": t["uiTheme"], "url": src, "imported": time.time()}}
+    def add(self, body):
+        """save a theme the browser read from an extension; only the known fields and hex colours are kept"""
+        if not isinstance(body, dict):
+            raise BadRequest("give a theme object")
+        ext, ty = body.get("extension"), body.get("type")
+        if not isinstance(ext, str) or not self.EXT_RE.fullmatch(ext):
+            raise BadRequest('"extension" must be publisher.extension')
+        for k in ("label", "name"):
+            if not isinstance(body.get(k), str) or not body[k].strip():
+                raise BadRequest(f'"{k}" must be text')
+        if ty not in ("light", "dark"):
+            raise BadRequest('"type" must be light or dark')
+        colors = body.get("colors")
+        colors = {k: v.strip() for k, v in colors.items() if self.KEY_RE.fullmatch(k) and isinstance(v, str)
+                  and self.COLOR_RE.fullmatch(v.strip())} if isinstance(colors, dict) else {}
+        if not colors:
+            raise BadRequest("the theme has no colours")
+        label = body["label"][:200]
+        tid = re.sub(r"[^a-z0-9]+", "-", f"{ext}-{label}".lower()).strip("-")[:150]
+        rec = {"id": tid, "name": body["name"][:200], "type": ty, "colors": colors,
+               "source": {"extension": ext, "label": label, "uiTheme": str(body.get("uiTheme") or "")[:20],
+                          "url": "https://open-vsx.org/extension/" + ext.replace(".", "/"), "imported": time.time()}}
         _atomic_write(self._path(tid), json.dumps(rec, indent=1).encode())
-        return 201, rec
+        return rec
 
     def list(self):
         out = []
@@ -959,13 +946,12 @@ class Handler(BaseHTTPRequestHandler):
                 filename, data, message = parse_upload(self.headers, self.read_body(), query)
                 rec, created = self.store.add(parts[2], filename or "", data, message)
                 return self.send_json(rec, 201 if created else 200)
-            if parts == ["api", "themes", "import"]:
+            if parts == ["api", "themes"]:
                 try:
-                    body = json.loads(self.read_body(MAX_META) or b"null")
+                    body = json.loads(self.read_body(MAX_THEME) or b"null")
                 except ValueError:
                     raise BadRequest("send JSON")
-                status, out = self.server.themes.import_(body)
-                return self.send_json(out, status)
+                return self.send_json(self.server.themes.add(body), 201)
             if parts == ["api", "exports"]:
                 url = self.store.add_export(query.get("filename", "part.stl"), self.read_body())
                 base = (getattr(self.server, "public_url", None) or "").rstrip("/")

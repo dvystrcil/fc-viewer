@@ -172,7 +172,7 @@ const scenes = {
   async themeurl() {
     await page.goto(base + `/#/m/${M}/2`); await loaded();
     await page.selectOption('.theme-sel', 'import-url');
-    await page.fill('.theme-url', 'https://vscodethemes.com/e/SamsadChalilValappil.liquid-glass-theme/liquid-glass-dark-by-samsad');
+    await page.fill('.theme-url', 'https://vscodethemes.com/e/enkia.tokyo-night/tokyo-night-storm');
     await page.click('.theme-url-dlg button[type=submit]');
     await page.waitForSelector('.theme-pick', { timeout: 60000 });
     await page.waitForTimeout(300);
