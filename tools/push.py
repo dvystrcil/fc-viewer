@@ -4,20 +4,75 @@
   push.py <name> <file> -m "<message>" [--url http://localhost:8642]   (or FC_VIEWER_URL)
 
 Prints "fc-viewer: OK <name> r<n>: <url>" (or "... unchanged" when the file equals the latest revision).
+An assembly that links to parts in other FreeCAD files (App::Link) goes with those files, as one zip that keeps their folders.
 For a FreeCAD project with a <project>-print folder beside it (Print Preflight's Export for Printing), the 3MF in it goes
 along, unless it was made from another version of the project. --no-print leaves it out.
 For an assembly, --print-from part.FCStd sends the 3MF of a part in it, from that part's own project.
 
-Without the 3MF, the same as: curl --data-binary @<file> "<url>/api/models/<name>?filename=<file>&message=<message>"
+Without links and 3MF, the same as: curl --data-binary @<file> "<url>/api/models/<name>?filename=<file>&message=<message>"
 """
 import argparse, hashlib, io, json, os, sys, urllib.error, urllib.parse, urllib.request, zipfile
+import xml.etree.ElementTree as ET
+
+
+def links(path):
+    """the other FreeCAD files that the App::Links in a FreeCAD file point at, as full paths"""
+    if not path.lower().endswith(".fcstd"):
+        return []
+    out = []
+    try:
+        with zipfile.ZipFile(path) as z, z.open("Document.xml") as f:
+            for _, e in ET.iterparse(f):
+                if e.tag == "Property":
+                    if e.get("name") == "LinkedObject":
+                        out += [x.get("file") for x in e.iter() if x.get("file")]
+                    e.clear()
+    except (zipfile.BadZipFile, KeyError, ET.ParseError):      # not a project: the viewer says so when it opens it
+        return []
+    return [os.path.normpath(os.path.join(os.path.dirname(path), n)) for n in dict.fromkeys(out)]
+
+
+def with_links(path):
+    """[path, and every FreeCAD file it links to, also through another]. A missing one stops the push"""
+    found = [os.path.abspath(path)]
+    for f in found:                        # it grows while it runs
+        for n in links(f):
+            if n not in found:
+                if not os.path.isfile(n):
+                    raise SystemExit(f"fc-viewer: nothing sent. {n} isn't there, and {os.path.basename(f)} links to it")
+                found.append(n)
+    return found
+
+
+def assembly_zip(files):
+    """(the zip, the names in it) for an assembly, files[0], and the files it links to. The same files always give the same bytes"""
+    try:
+        root = os.path.commonpath([os.path.dirname(f) for f in files])
+    except ValueError:
+        raise SystemExit("fc-viewer: nothing sent. The assembly and its parts are on different drives")
+    names = [os.path.relpath(f, root).replace(os.sep, "/") for f in files]
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:   # stored: an .FCStd is a zip already
+        z.writestr(zipfile.ZipInfo("bundle.json"), json.dumps({"assembly": names[0]}))
+        for n, f in sorted(zip(names, files)):
+            with open(f, "rb") as g:
+                z.writestr(zipfile.ZipInfo(n), g.read())
+    return out.getvalue(), names
 
 
 def push(url, name, path, message):
-    q = urllib.parse.urlencode({"filename": os.path.basename(path), "message": message})
-    with open(path, "rb") as f:
-        req = urllib.request.Request(f"{url.rstrip('/')}/api/models/{urllib.parse.quote(name, safe='')}?{q}",
-                                     data=f.read(), method="POST", headers={"Content-Type": "application/octet-stream"})
+    files = with_links(path)
+    filename = os.path.basename(path)
+    if len(files) > 1:
+        data, names = assembly_zip(files)
+        filename = os.path.splitext(filename)[0] + ".zip"
+        print(f"fc-viewer: {names[0]} links to {', '.join(sorted(names[1:]))}: sending them together")
+    else:
+        with open(path, "rb") as f:
+            data = f.read()
+    q = urllib.parse.urlencode({"filename": filename, "message": message})
+    req = urllib.request.Request(f"{url.rstrip('/')}/api/models/{urllib.parse.quote(name, safe='')}?{q}",
+                                 data=data, method="POST", headers={"Content-Type": "application/octet-stream"})
     try:
         with urllib.request.urlopen(req) as r:
             return json.loads(r.read())

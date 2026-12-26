@@ -29,6 +29,8 @@ API
   POST /api/models/<name>                push the next revision (PUT works too). Either
                                            a raw body + ?filename=<f>&message=<m>, or
                                            multipart/form-data with fields file (+ filename) and message.
+                                         A .zip is a bundle of model files, or a FreeCAD assembly with the files it
+                                           links to (bundle.json {"assembly": <path>}; tools/push.py makes it).
                                          An upload identical to the latest revision is not stored again.
   GET  /api/models/<name>/<rev>/thumbnail   a PNG: the one rendered by the browser, else the one inside
                                            the .FCStd (thumbnails/Thumbnail.png); 404 if neither
@@ -136,12 +138,21 @@ BUNDLE_MANIFEST = "bundle.json"
 def check_bundle(data):
     """a .zip revision (a bundle): model files at its top level, no zip inside, and an optional
     bundle.json {"files": [{"file": <member>, "label"?: <text>}, ...]} naming only model files in it.
+    Or a linked assembly: {"assembly": <member>}, an .FCStd, with the .FCStd files it links to in their folders.
     Raises BadRequest. The browser reads it the same way (web/lib/bundle.js)."""
     try:
         z = zipfile.ZipFile(io.BytesIO(data))
         names = [i.filename for i in z.infolist() if not i.is_dir()]
     except (zipfile.BadZipFile, ValueError) as e:
         raise BadRequest(f"bundle: not a readable zip ({e})")
+    man = None
+    if BUNDLE_MANIFEST in names:
+        try:
+            man = json.loads(z.read(BUNDLE_MANIFEST))
+        except (ValueError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error):
+            pass
+    if isinstance(man, dict) and "assembly" in man:
+        return check_assembly(man, names)
     is_model = lambda n: "." in n and n.rsplit(".", 1)[-1].lower() in MODEL_EXTS - {"zip"}
     for n in names:
         if "/" in n or "\\" in n or n.startswith("."):
@@ -150,10 +161,9 @@ def check_bundle(data):
             raise BadRequest(f"bundle: {n!r}: no zip inside a bundle")
     if BUNDLE_MANIFEST in names:
         try:
-            man = json.loads(z.read(BUNDLE_MANIFEST))
             files = man["files"]
             assert isinstance(files, list) and files
-        except (ValueError, KeyError, TypeError, AssertionError):
+        except (KeyError, TypeError, AssertionError):
             raise BadRequest('bundle: bundle.json must be {"files": [{"file": ..., "label"?: ...}, ...]}')
         for e in files:
             if not isinstance(e, dict) or not isinstance(e.get("file"), str):
@@ -164,6 +174,23 @@ def check_bundle(data):
                 raise BadRequest(f"bundle: the label of {e['file']!r} must be text")
     elif not any(is_model(n) for n in names):
         raise BadRequest(f"bundle: no model file in the zip (one of {sorted(MODEL_EXTS - {'zip'})})")
+
+
+def check_assembly(man, names):
+    """a linked assembly's zip: only FreeCAD files, at paths that stay inside the folder somebody unpacks it in"""
+    if "files" in man:
+        raise BadRequest("bundle: bundle.json has either \"assembly\" or \"files\", not both")
+    for n in names:
+        if n == BUNDLE_MANIFEST:
+            continue
+        if "\\" in n or ":" in n or any(not p or p.startswith(".") for p in n.split("/")):
+            raise BadRequest(f"bundle: {n!r}: not a plain path inside the zip")
+        if not n.lower().endswith(".fcstd"):
+            raise BadRequest(f"bundle: {n!r}: an assembly's zip holds only FreeCAD files")
+    if man["assembly"] not in names or man["assembly"] == BUNDLE_MANIFEST:
+        raise BadRequest(f"bundle: bundle.json names the assembly {man['assembly']!r}, not a FreeCAD file in the zip")
+
+
 EXPORT_EXTS = {"stl", "3mf", "obj", "step", "stp"}
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}$")
 MAX_UPLOAD = 1 << 30  # 1 GiB

@@ -2,12 +2,12 @@
 //   { roots: [Node], parts: [Node] }
 //   Node = { id, label, kind: 'group'|'part', matrix (column-major or null), color,
 //            ownVisible, savedVisible, children, explode ([x,y,z] or null), bom (parts-list entry or null),
-//            license ({text, url} or null; the model's own is { roots, parts, license, comment }), meshes: [{positions, normals, index, faces, color}],
+//            license ({text, url} or null; the model's own is { roots, parts, license, comment, missing }), meshes: [{positions, normals, index, faces, color}],
 //            (faces: occt's brep_faces as flat [first, last, ...] triangle ranges, or null for meshes)
 //            source: how to re-tessellate this part finer for export }
 import { unzipSync } from '/vendor/fflate/browser.js';
 import { buildFcstdTree, parseBms, placementMatrix } from './fcstd.js';
-import { bundleEntries } from './bundle.js';
+import { bundleAssembly, bundleEntries, fcstdOpener } from './bundle.js';
 import { decodeStepName } from './names.js';
 
 // --- occt worker pool ---------------------------------------------------------
@@ -60,12 +60,12 @@ function occtMeshes(result, defaultColor = null) {
 }
 
 // --- FCStd ---------------------------------------------------------------------
-async function loadFcstd(bytes, onProgress) {
-  const files = unzipSync(bytes);
-  const text = (f) => (files[f] ? new TextDecoder().decode(files[f]) : null);
-  const doc = text('Document.xml');
-  if (!doc) throw new Error('no Document.xml in this .FCStd');
-  const tree = buildFcstdTree(doc, text('GuiDocument.xml'), (f) => files[f] || null);
+// files: the FreeCAD files of the revision by path (one, or a linked assembly's); path: the one to draw
+async function loadFcstd(files, path, onProgress) {
+  const open = fcstdOpener(files, unzipSync);
+  const main = open(path);
+  if (!main) throw new Error('no Document.xml in this .FCStd');
+  const tree = buildFcstdTree(main.doc, main.gui, main.read, { path, open });
   const parts = [];
   const jobs = [];
   // App::Link copies point at the same .brp: tessellate each file once and share the result (the meshes' arrays
@@ -81,7 +81,7 @@ async function loadFcstd(bytes, onProgress) {
     }
     out.kind = 'part';
     parts.push(out);
-    const data = files[n.file];
+    const data = open(n.path).read(n.file), key = `${n.path}\n${n.file}`;
     if (!data) { out.missing = true; return out; }
     total++;
     if (n.kind === 'mesh') {
@@ -94,8 +94,8 @@ async function loadFcstd(bytes, onProgress) {
       out.source = { kind: 'brep', bytes: data };
       // a .brp carries the object's own placement: undo it to export in the part's frame
       out.partFrame = n.ownPlacement ?? null;
-      if (!tess.has(n.file)) tess.set(n.file, occtRead('brep', data, DISPLAY));
-      jobs.push(tess.get(n.file).then((r) => {
+      if (!tess.has(key)) tess.set(key, occtRead('brep', data, DISPLAY));
+      jobs.push(tess.get(key).then((r) => {
         out.meshes = occtMeshes(r, n.color);
         onProgress?.(++done, total);
       }).catch((e) => { out.error = String(e); onProgress?.(++done, total); }));
@@ -105,7 +105,7 @@ async function loadFcstd(bytes, onProgress) {
   const roots = tree.roots.map(convert);
   onProgress?.(done, total);
   await Promise.all(jobs);
-  return { roots, parts, license: tree.license ?? null, comment: tree.comment ?? null };
+  return { roots, parts, license: tree.license ?? null, comment: tree.comment ?? null, missing: tree.missing };
 }
 
 // --- STEP / IGES / BREP --------------------------------------------------------
@@ -154,8 +154,10 @@ async function loadStl(bytes) {
 // go into one: a file with a label in bundle.json is wrapped in a group of that name.
 async function loadBundle(bytes, onProgress) {
   const files = unzipSync(bytes);
+  const assembly = bundleAssembly(files);
+  if (assembly) return loadFcstd(files, assembly, onProgress);
   const entries = bundleEntries(files);
-  const roots = [], parts = [];
+  const roots = [], parts = [], missing = [];
   let before = 0;
   for (const e of entries) {
     let last = [0, 0];
@@ -173,14 +175,15 @@ async function loadBundle(bytes, onProgress) {
       roots.push(...m.roots);
     }
     parts.push(...m.parts);
+    missing.push(...(m.missing || []));
   }
-  return { roots, parts, license: null };
+  return { roots, parts, license: null, missing };
 }
 
 export async function loadModel(bytes, ext, onProgress) {
   ext = ext.toLowerCase();
   if (ext === 'zip') return loadBundle(bytes, onProgress);
-  if (ext === 'fcstd') return loadFcstd(bytes, onProgress);
+  if (ext === 'fcstd') return loadFcstd({ 'model.FCStd': bytes }, 'model.FCStd', onProgress);
   if (ext === 'step' || ext === 'stp') return loadOcct('step', bytes, onProgress);
   if (ext === 'iges' || ext === 'igs') return loadOcct('iges', bytes, onProgress);
   if (ext === 'brep' || ext === 'brp') return loadOcct('brep', bytes, onProgress);

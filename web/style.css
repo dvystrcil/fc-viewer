@@ -148,6 +148,8 @@ main { position: fixed; inset: var(--bar) 0 0 0; }
 .bom table { border-collapse: collapse; margin-top: 4px; width: 100%; }
 .bom td { padding: 1px 0; vertical-align: top; }
 .bom td.q { font: 12px var(--mono); color: var(--ink-2); white-space: nowrap; padding-right: 8px; text-align: right; width: 1%; }
+.missing { border-bottom: 1px solid var(--rule); padding: 6px 10px; font-size: 12px; color: var(--removed); flex-shrink: 0; overflow-wrap: anywhere; }
+.missing div { color: var(--ink-2); margin-top: 4px; }
 .bom .other-lic { margin-top: 6px; font-size: 12px; color: var(--ink-2); }
 .lic { font: 12px var(--mono); color: var(--ink-2); margin-left: 10px; white-space: nowrap; }
 a.lic { color: var(--link); text-decoration: underline dotted; }

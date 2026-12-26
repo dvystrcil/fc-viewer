@@ -922,6 +922,7 @@ class ModelPage {
         h('button', { class: 'btn ghost', title: 'show every part', onclick: () => this.setShowAll(true) }, 'Show all'),
         h('button', { class: 'btn ghost' + (allShown === false ? ' on' : ''), title: 'the visibility saved in the file', onclick: () => this.setShowAll(false) }, 'As saved'),
         h('button', { class: 'btn ghost', title: 'collapse the tree', onclick: () => { this.expanded.clear(); this.renderTreeBody(body); } }, '−')),
+      this.renderMissing(m),
       this.renderPartsList(m),
       body);
     this.renderTreeBody(body);
@@ -1073,6 +1074,16 @@ class ModelPage {
       list.length ? h('table', {}, ...list.map((r) => h('tr', {}, h('td', { class: 'q' }, `${r.count} ×`), h('td', {}, r.name)))) : null,
       other.length ? h('div', { class: 'other-lic' }, 'Under their own terms:',
         ...other.map((o) => h('div', {}, `${o.labels.join(', ')}: `, this.licenceBadge(describeLicence(o.licence), 'this part\'s own licence')))) : null);
+  }
+
+  // the links that aren't drawn, because the file they point into isn't in this revision
+  renderMissing(m) {
+    if (!m.missing?.length) return null;
+    const files = [...new Set(m.missing.map((x) => x.file.split(/[\\/]/).pop()))];
+    const n = m.missing.length;
+    return h('div', { class: 'missing', title: [...new Set(m.missing.map((x) => `${x.label}: ${x.file}`))].join('\n') },
+      `${n} linked part${n === 1 ? ' is' : 's are'} not shown. This revision doesn't have ${files.length === 1 ? 'the file' : 'the files'} ${files.join(', ')}.`,
+      PUBLIC ? null : h('div', {}, 'Push the assembly with ', h('code', {}, 'tools/push.py'), ': it sends the linked files too.'));
   }
 
   renderTreeBody(body) {
@@ -1237,7 +1248,12 @@ class ModelPage {
     const meshesOut = [];
     // frame: a single part in its own frame; a group relative to the group
     node.outer.updateMatrixWorld(true);
-    const groupInv = node.inner.matrixWorld.clone().invert();
+    // A link can scale its target. The scale belongs to the part you print, so the frame leaves it out.
+    const scale = new THREE.Vector3().setFromMatrixScale(node.inner.matrixWorld);
+    const isScaled = scale.toArray().some((v) => Math.abs(v - 1) > 1e-6);
+    const frame = node.inner.matrixWorld.clone();
+    if (isScaled) frame.scale(new THREE.Vector3(1 / scale.x, 1 / scale.y, 1 / scale.z));
+    const groupInv = frame.invert();
     const oriented = !isIdentity(this.orientation);
     for (const p of leaves) {
       const ms = await exportMeshes(p, EXPORT_TESSELLATION);
@@ -1247,6 +1263,7 @@ class ModelPage {
         mat = p.inner.matrixWorld.clone();
       } else if (leaves.length === 1 && p === node) {
         mat = p.partFrame ? new p.inner.matrix.constructor().fromArray(p.partFrame).invert() : null;
+        if (isScaled) mat = new THREE.Matrix4().makeScale(scale.x, scale.y, scale.z).multiply(mat ?? new THREE.Matrix4());
       } else {
         // undo the explode offsets: use the resting world matrix of each part relative to the group
         mat = groupInv.clone().multiply(p.inner.matrixWorld);

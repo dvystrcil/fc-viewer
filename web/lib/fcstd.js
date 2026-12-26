@@ -11,10 +11,16 @@
 //   - Labels are STEP-unescaped ("\X2\041a...\X0\" -> "К...").
 //   - Features inside a PartDesign Body, sketches, datums and objects consumed by
 //     a boolean are not parts.
+//   - An App::Link draws its target, also one in another file (a linked assembly), with the link's
+//     placement, Link Transform, scale and elements.
 import { parseXml, child, children, find, findAll } from './xml.js';
 import { decodeStepName } from './names.js';
+import { linkedPath } from './bundle.js';
 
-const CONTAINERS = new Set(['App::Part', 'App::DocumentObjectGroup', 'App::LinkGroup']);
+// An Assembly::AssemblyLink holds links to the parts of the assembly it links, so it is a container too.
+const CONTAINERS = new Set(['App::Part', 'App::DocumentObjectGroup', 'App::LinkGroup', 'Assembly::AssemblyObject', 'Assembly::AssemblyLink']);
+const LINKS = new Set(['App::Link', 'App::LinkElement']);
+const IDENTITY = placementMatrix({});
 const NOT_PARTS = /^(App::(Origin|Line|Plane|Point|VarSet|TextDocument|FeatureTest)|Sketcher::|Spreadsheet::|TechDraw::|Measure::|Part::Part2D|PartDesign::(Plane|Line|Point|CoordinateSystem|ShapeBinder|SubShapeBinder)|Part::Datum)/;
 // link properties through which a shape object consumes another (booleans, compounds, extrusions...)
 const CONSUMES = new Set(['Base', 'Tool', 'Shapes', 'Links', 'Source', 'Objects', 'Sections', 'Spine', 'Profile']);
@@ -126,16 +132,30 @@ function links(prop) {
   return prop ? findAll(prop, 'Link').map((l) => l.attrs.value).filter(Boolean) : [];
 }
 
-// An App::Link's target: <Link value>/<LinkSub value> (older files), or <XLink name>/<XLinkSub name> (FreeCAD 1.x,
-// also for a link within the same file, file=""). A link into another file (file="x.FCStd") isn't drawn: it's null.
+// An App::Link's target, { file, name }: <Link value>/<LinkSub value> (older files), or <XLink file name>/<XLinkSub file name>
+// (FreeCAD 1.x). file is null for an object in the same file, else the other file's path from this one.
 function linkTarget(prop) {
   const l = find(prop, 'Link') || find(prop, 'LinkSub');
-  if (l) return l.attrs.value || null;
+  if (l) return l.attrs.value ? { file: null, name: l.attrs.value } : null;
   const x = find(prop, 'XLink') || find(prop, 'XLinkSub');
-  return x && !x.attrs.file ? x.attrs.name || null : null;
+  return x?.attrs.name ? { file: x.attrs.file || null, name: x.attrs.name } : null;
 }
 
-export function buildFcstdTree(docXml, guiXml, readFile = () => null) {
+// A list FreeCAD keeps in a file of its own: a count, then `width` numbers for each entry (doubles, or floats when the
+// document is saved in single precision).
+function numberList(bytes, width) {
+  if (!bytes || bytes.length < 4) return [];
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), n = dv.getUint32(0, true);
+  const size = n ? (bytes.length - 4) / (n * width) : 0;
+  if (size !== 8 && size !== 4) return [];
+  const at = (i) => (size === 8 ? dv.getFloat64(4 + i * 8, true) : dv.getFloat32(4 + i * 4, true));
+  return Array.from({ length: n }, (_, i) => Array.from({ length: width }, (_, k) => at(i * width + k)));
+}
+
+const scaled = (m, [x, y, z]) => (x === 1 && y === 1 && z === 1 ? m : multiply(m, [x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1]));
+
+// One document's objects, by name, and which of them are parts.
+function readDocument(docXml, guiXml, readFile, path) {
   const doc = parseXml(docXml);
   const types = new Map();
   for (const o of children(child(doc, 'Objects'), 'Object')) types.set(o.attrs.name, o.attrs.type);
@@ -149,7 +169,7 @@ export function buildFcstdTree(docXml, guiXml, readFile = () => null) {
       name, type,
       label: decodeStepName(find(p.Label, 'String')?.attrs.value ?? name),
       placement: find(p.Placement, 'PropertyPlacement')?.attrs ?? null,
-      group: links(p.Group),
+      group: links(type === 'App::LinkGroup' && !p.Group ? p.ElementList : p.Group),
       shapeFile: find(p.Shape, 'Part')?.attrs.file || null,
       meshFile: find(p.Mesh, 'Mesh')?.attrs.file || null,
       linked: linkTarget(p.LinkedObject),
@@ -187,31 +207,89 @@ export function buildFcstdTree(docXml, guiXml, readFile = () => null) {
     if (CONTAINERS.has(o.type)) for (const c of o.group) if (!parentOf.has(c)) parentOf.set(c, o.name);
   }
 
-  const isPart = (o) => o && !consumed.has(o.name) && !NOT_PARTS.test(o.type);
+  const dp = props(doc);
+  return { path, info, order, consumed, parentOf, readFile, license: licence(dp), comment: comment(dp) };
+}
 
-  function build(name, parentVisible, seen) {
-    const o = info.get(name);
-    if (!isPart(o) || seen.has(name)) return null;
-    const own = o.visible !== false;
-    const node = { name, label: o.label, type: o.type, kind: 'group', file: null, matrix: null,
+// { roots, license, comment, missing }. For links into other files, `open(path)` gives another file of the revision as
+// { doc, gui, read } (its Document.xml, its GuiDocument.xml or null, and a reader of its members), or null; `path` is this
+// file's own path among them. A drawn node's `path` says which file its shape is in. missing: [{ label, file }], the links
+// that aren't drawn because their target isn't in the revision.
+export function buildFcstdTree(docXml, guiXml, readFile = () => null, { path = '', open = () => null } = {}) {
+  const main = readDocument(docXml, guiXml, readFile, path);
+  const documents = new Map([[path, main]]);
+  const missing = [];
+
+  function documentAt(p) {
+    if (!documents.has(p)) {
+      const f = open(p);
+      documents.set(p, f ? readDocument(f.doc, f.gui, f.read, p) : null);
+    }
+    return documents.get(p);
+  }
+
+  // the document and the object a link points at, or null
+  function follow(d, o) {
+    if (!o.linked) return null;
+    const { file, name } = o.linked;
+    const p = file ? linkedPath(d.path, file) : d.path;
+    const td = p === null ? null : documentAt(p), t = td?.info.get(name);
+    if (!t && file) missing.push({ label: o.label, file });
+    return t ? { d: td, o: t } : null;
+  }
+
+  // linked: this object is drawn because a link points at it. Then its own visibility doesn't count (the link's does), and
+  // a feature inside a body is drawn too.
+  function build(d, name, parentVisible, seen, linked = false) {
+    const o = d.info.get(name), key = `${d.path}\n${name}`;
+    if (!o || NOT_PARTS.test(o.type) || (d.consumed.has(name) && !linked) || seen.has(key)) return null;
+    const own = linked || o.visible !== false;
+    const node = { name, label: o.label, type: o.type, kind: 'group', file: null, path: d.path, matrix: null,
       ownVisible: own, savedVisible: own && parentVisible, color: o.color ?? null, children: [],
       explode: vector(o.props.ExplodeDirection), bom: bomEntry(o), license: licence(o.props) };
-    const next = new Set(seen).add(name);
+    const next = new Set(seen).add(key);
     if (CONTAINERS.has(o.type)) {
       if (o.type !== 'App::DocumentObjectGroup') node.matrix = placementMatrix(o.placement);
       for (const c of o.group) {
-        const n = build(c, node.savedVisible, next);
+        const n = build(d, c, node.savedVisible, next);
         if (n) node.children.push(n);
       }
       return node.children.length ? node : null;
     }
-    if (o.type === 'App::Link' && o.linked && info.has(o.linked)) {
-      const target = build(o.linked, node.savedVisible, next);
-      if (!target) return null;
-      const lp = placementMatrix(o.placement) ?? placementMatrix({});
-      const tp = placementMatrix(info.get(o.linked).placement) ?? placementMatrix({});
-      node.matrix = multiply(lp, invertRigid(tp));
-      node.children.push(target);
+    if (LINKS.has(o.type)) {
+      const t = follow(d, o);
+      // built once for each copy: every node has its own place in the tree
+      const target = () => {
+        const n = t && build(t.d, t.o.name, node.savedVisible, next, true);
+        if (n && !n.license && t.d !== d && t.d.license && t.d.license.text !== d.license?.text) n.license = t.d.license;
+        return n;
+      };
+      // without Link Transform the link's placement takes the place of the target's own
+      const undo = t && find(o.props.LinkTransform, 'Bool')?.attrs.value !== 'true' && t.o.placement ? invertRigid(placementMatrix(t.o.placement)) : IDENTITY;
+      const size = (ob) => { const v = find(ob.props.ScaleVector, 'PropertyVector')?.attrs; return v ? [+v.valueX, +v.valueY, +v.valueZ] : [1, 1, 1]; };
+      const place = scaled(placementMatrix(o.placement) ?? IDENTITY, size(o));
+      const count = +(find(o.props.ElementCount, 'Integer')?.attrs.value ?? 0);
+      if (!count) {
+        const n = target();
+        if (!n) return null;
+        node.matrix = multiply(place, undo);
+        node.children.push(n);
+        return node;
+      }
+      // a link array: its elements are objects of their own, or (Show Element off) two lists
+      const elements = links(o.props.ElementList).map((n) => d.info.get(n)).filter(Boolean);
+      const at = numberList(d.readFile(find(o.props.PlacementList, 'PlacementList')?.attrs.file), 7);
+      const sizes = numberList(d.readFile(find(o.props.ScaleList, 'VectorList')?.attrs.file), 3);
+      node.matrix = place;
+      for (let i = 0; i < count; i++) {
+        const e = elements[i], n = target();
+        if (!n) return null;
+        const [Px, Py, Pz, Q0, Q1, Q2, Q3] = at[i] ?? [];
+        const m = e ? scaled(placementMatrix(e.placement) ?? IDENTITY, size(e)) : scaled(placementMatrix({ Px, Py, Pz, Q0, Q1, Q2, Q3 }), sizes[i] ?? [1, 1, 1]);
+        const shown = !e || e.visible !== false;
+        node.children.push({ ...node, name: e?.name ?? `${name}_i${i}`, label: e?.label ?? `${o.label} ${i + 1}`, matrix: multiply(m, undo),
+          ownVisible: shown, savedVisible: shown && node.savedVisible, children: [n], explode: null, bom: null, license: null });
+      }
       return node;
     }
     if (o.meshFile) {
@@ -222,11 +300,10 @@ export function buildFcstdTree(docXml, guiXml, readFile = () => null) {
   }
 
   const roots = [];
-  for (const name of order) {
-    if (parentOf.has(name)) continue;
-    const n = build(name, true, new Set());
+  for (const name of main.order) {
+    if (main.parentOf.has(name) || main.info.get(name)?.type === 'App::LinkElement') continue;
+    const n = build(main, name, true, new Set());
     if (n) roots.push(n);
   }
-  const dp = props(doc);
-  return { roots, license: licence(dp), comment: comment(dp) };
+  return { roots, license: main.license, comment: main.comment, missing };
 }
