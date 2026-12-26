@@ -61,6 +61,15 @@ Solids (issue #44), only when FC_VIEWER_CONVERTER_URL names an fc-convert servic
   GET  /api/models/<name>/<rev>/solid    the stored result: {"ok", "reason", "faces", "volume_mm3", "files": [...]}
   GET  /api/models/<name>/<rev>/solid/<file>   download one of its files
   /api/config then says "converter": true; a revision in GET /api/models/<name> carries "solid": "ok" | "refused".
+
+Print files, made by Print Preflight's Export for Printing (https://github.com/dvystrcil/fc-print-preflight):
+  POST /api/models/<name>/<rev>/print    keep a 3MF beside a FreeCAD revision, in <data>/store/<name>/<rev>.print/. The body
+                                           is a zip of one .3mf and every .receipt.json of the export (tools/push.py sends it).
+                                           201; it replaces an earlier one. 409 when a receipt is for another version of the
+                                           project, or says that a part needs a fix. 400 for a 3MF that holds more than shapes:
+                                           one saved by a slicer has its owner's presets in it.
+  GET  /api/models/<name>/<rev>/print/<name>-r<rev>.3mf   download it; the public mode too, for a public revision
+  A revision with one carries "print": {"name", "url", "size", "parts", "layer_height", "supports"}.
 """
 import argparse
 import concurrent.futures
@@ -81,6 +90,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -159,6 +169,7 @@ MAX_THUMB = 512 << 10  # a 256 px PNG is ~20-80 KiB
 MAX_META = 64 << 10
 MAX_THEME = 256 << 10  # a theme's colours as JSON; a full theme is ~20-60 KiB
 MAX_SOLID = 256 << 20  # the largest file accepted back from the converter
+MAX_PRINT = 256 << 20  # a 3MF and its receipts, unpacked
 CONVERT_TIMEOUT = 420  # seconds to wait for fc-convert (its own limit is 300 s, plus margin)
 SOLID_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(FCStd|step)$")
 PUBLIC_MAX_AGE = 600  # seconds a cache may keep a public revision file: the most an unpublish waits
@@ -179,6 +190,10 @@ def content_type(path):
 
 class BadRequest(Exception):
     pass
+
+
+class Conflict(Exception):
+    """the request is well formed, but does not fit what is stored"""
 
 
 def vendor_version(name):
@@ -249,6 +264,47 @@ def safe_filename(name, default="part.stl"):
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or os.path.splitext(default)[0]
     ext = re.sub(r"[^A-Za-z0-9]", "", ext).lower()
     return f"{base[:80]}.{ext}" if ext else base[:80]
+
+
+PRINT_MEMBERS = {"[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model"}  # all that Export for Printing writes in a 3MF
+
+
+def read_print_files(data):
+    """(the 3MF's name, its bytes, [receipt]) from a zip of print files. Raises BadRequest."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            infos = [i for i in z.infolist() if not i.is_dir()]
+            if sum(i.file_size for i in infos) > MAX_PRINT:
+                raise BadRequest(f"print files: too large (max {MAX_PRINT} bytes)")
+            files = {i.filename: z.read(i) for i in infos}
+    except (zipfile.BadZipFile, ValueError, RuntimeError, NotImplementedError, zlib.error) as e:
+        raise BadRequest(f"print files: not a readable zip ({e})")
+    receipts, tmf = [], []
+    for n, b in files.items():
+        if n.endswith(".receipt.json"):
+            try:
+                r = json.loads(b)
+            except ValueError:
+                r = None
+            if not isinstance(r, dict):
+                raise BadRequest(f"print files: {n} is not a receipt")
+            receipts.append(r)
+        elif n.lower().endswith(".3mf"):
+            tmf.append(n)
+        else:
+            raise BadRequest(f"print files: unexpected file {n!r}")
+    if len(tmf) != 1:
+        raise BadRequest(f"print files: give one 3MF, not {len(tmf)}")
+    if not receipts:
+        raise BadRequest("print files: no receipt (.receipt.json) beside the 3MF")
+    try:
+        with zipfile.ZipFile(io.BytesIO(files[tmf[0]])) as z:
+            inside = set(z.namelist())
+    except zipfile.BadZipFile:
+        raise BadRequest(f"print files: {tmf[0]} is not a 3MF")
+    if inside != PRINT_MEMBERS:
+        raise BadRequest("print files: this 3MF is not the one from Export for Printing. One saved by a slicer can hold your presets")
+    return tmf[0], files[tmf[0]], receipts
 
 
 class Store:
@@ -436,6 +492,46 @@ class Store:
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
+
+    # -- print files: a 3MF beside a FreeCAD revision -----------------------------
+    def _print_dir(self, name, rev):
+        return os.path.join(self._dir(name), f"{int(rev)}.print")
+
+    def print_info(self, name, rev):
+        """what the API shows of a revision's print files, or None. The receipts stay on the server: they hold the owner's notes"""
+        try:
+            with open(os.path.join(self._print_dir(name, rev), "print.json")) as f:
+                return json.load(f)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    def set_print(self, name, rec, tmf, data, receipts):
+        """keep a 3MF for a revision; raises Conflict when it isn't this revision's, or a part needs a fix"""
+        if any(r.get("project_sha256") != rec["sha256"] for r in receipts):
+            raise Conflict(f"this 3MF was made from another version of the project than r{rec['rev']}: save the project, export it again, then push both")
+        bad = [str(r.get("part")) for r in receipts if r.get("result") != "OK"]
+        if bad:
+            raise Conflict(f"the export says that these parts need a fix: {', '.join(bad)}")
+        fn = f"{os.path.splitext(safe_filename(tmf))[0] or 'part'}-r{rec['rev']}.3mf"
+        heights = {(r.get("profile") or {}).get("layer_height") for r in receipts}
+        supports = any((r.get("note") or {}).get("support") == "slicer" and any(f.get("rule") == "air" for f in r.get("warns") or []) for r in receipts)
+        info = {"name": fn, "url": f"/api/models/{urllib.parse.quote(name, safe='')}/{rec['rev']}/print/{fn}", "size": len(data),
+                "parts": [str(r.get("part")) for r in receipts], "layer_height": heights.pop() if len(heights) == 1 else None, "supports": supports}
+        d = self._print_dir(name, rec["rev"])
+        with self.lock:
+            tmp = tempfile.mkdtemp(prefix=".print-", dir=self._dir(name))
+            try:
+                for n, b in (("print.3mf", data), ("receipts.json", json.dumps(receipts, indent=1).encode()), ("print.json", json.dumps(info, indent=1).encode())):
+                    with open(os.path.join(tmp, n), "wb") as f:
+                        f.write(b)
+                os.chmod(tmp, 0o755)  # mkdtemp makes it private, and the public server may be another user
+                if os.path.isdir(d):
+                    shutil.rmtree(d)
+                os.rename(tmp, d)
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+        return info
 
     # -- per-name metadata -------------------------------------------------------
     def meta(self, name):
@@ -943,6 +1039,9 @@ class Handler(BaseHTTPRequestHandler):
                     revs = [dict(r, thumbnail=self.store.thumbnail(name, r["rev"])[1],
                                  **({} if pub else {"public": r["rev"] in shown, "solid": self.solid_state(name, r)}))
                             for r in revs]
+                    for r in revs:
+                        if r["ext"] == "fcstd" and (info := self.store.print_info(name, r["rev"])):
+                            r["print"] = info
                     return self.send_json({"name": name, "revisions": revs, "meta": self.visible_meta(name)})
                 if len(parts) == 4 and parts[3] == "meta":
                     return self.send_json(self.visible_meta(name))
@@ -959,6 +1058,12 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(self.solid_view(name, rev, rep))
                     p = self.store.solid_file(name, rev, parts[5])
                     return self.send_file(p, parts[5]) if p else self.error(404, "no such file")
+                if len(parts) == 6 and parts[4] == "print":
+                    info = self.store.print_info(name, rev) if rev.isdigit() else None
+                    if not info or parts[5] != info["name"]:
+                        return self.error(404, "no such file")
+                    p = os.path.join(self.store._print_dir(name, rev), "print.3mf")  # a new export can replace it
+                    return self.send_file(p, info["name"], cache=f"public, max-age={PUBLIC_MAX_AGE}" if pub else "no-cache", etag=file_etag(p))
                 if len(parts) == 5 and parts[4] == "thumbnail":
                     png, _ = self.store.thumbnail(name, rev)
                     return self.send_bytes(png, "image/png") if png else self.error(404, "no thumbnail")
@@ -1079,6 +1184,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(self.store.set_meta(parts[2], patch))
             if parts[:2] == ["api", "models"] and len(parts) == 5 and parts[4] == "solid":
                 return self.make_solid(parts[2], parts[3], query)
+            if parts[:2] == ["api", "models"] and len(parts) == 5 and parts[4] == "print":
+                rec = self.store.record(parts[2], parts[3])
+                body = self.read_body(MAX_PRINT)
+                if not rec:
+                    return self.error(404, "no such revision")
+                if rec["ext"] != "fcstd":
+                    return self.error(400, f"print files go with a FreeCAD project (this revision is .{rec['ext']})")
+                try:
+                    return self.send_json(self.store.set_print(parts[2], rec, *read_print_files(body)), 201)
+                except Conflict as e:
+                    return self.error(409, str(e))
             if parts[:2] == ["api", "models"] and len(parts) == 5 and parts[4] == "thumbnail":
                 if not self.store.revisions(parts[2]):
                     return self.error(404, "no such name")

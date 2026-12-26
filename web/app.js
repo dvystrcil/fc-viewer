@@ -15,6 +15,8 @@ import { MeasureTool, topologyOf } from './lib/measuretool.js';
 import { faceInfo } from './lib/measure.js';
 import { partsList } from './lib/explode.js';
 import { describeLicence, partLicences } from './lib/licence.js';
+import { pickPrintFiles, printSummary } from './lib/printfiles.js';
+import { zipSync } from '/vendor/fflate/browser.js';
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const h = (tag, attrs = {}, ...kids) => {
@@ -777,7 +779,7 @@ class ModelPage {
       const share = PUBLIC ? null : h('button', { class: 'btn' + (rec.public ? ' pub on' : ''),
         title: rec.public ? `r${rec.rev} is shared by the public server: click to make it private` : `share r${rec.rev} on the public server (server.py --public)`,
         onclick: () => this.togglePublic(rec) }, rec.public ? 'Public' : 'Share');
-      fill(right, ...[revs, this.solidControl(rec), share,
+      fill(right, ...[revs, this.solidControl(rec), this.printControl(rec), share,
         h('button', { class: 'btn', disabled: !prev, title: prev ? `compare r${Math.min(prev.rev, rec.rev)} with r${Math.max(prev.rev, rec.rev)}` : 'only one revision',
           onclick: () => go(`${modelHash(this.name, `${Math.min(prev.rev, rec.rev)}..${Math.max(prev.rev, rec.rev)}`)}?side`) }, 'Compare')].filter(Boolean));
     }
@@ -932,6 +934,51 @@ class ModelPage {
     const tip = `${d.name}: ${title}`; // the bar cuts a long name short
     return d.url ? h('a', { class: cls, href: d.url, target: '_blank', rel: 'noopener', title: tip }, `Licence: ${d.name}`)
       : h('span', { class: cls, title: tip }, `Licence: ${d.name}`);
+  }
+
+  // ---- print files: the 3MF from Print Preflight, beside a FreeCAD revision ------------------------------------
+  printControl(rec) {
+    if (rec.ext !== 'fcstd' || (PUBLIC && !rec.print)) return null;
+    const pop = h('div', { class: 'pop' });
+    return h('details', { class: 'solid-ctl print-ctl', open: this.printOpen === rec.rev,
+      ontoggle: (e) => { this.printOpen = e.target.open ? rec.rev : null; if (e.target.open) this.renderPrint(rec, pop); } },
+    h('summary', { class: 'btn' + (rec.print ? ' on' : ''), title: rec.print ? 'the 3MF for this revision' : 'keep the 3MF from Print Preflight with this revision' }, rec.print ? '3MF' : 'Add 3MF'), pop);
+  }
+
+  renderPrint(rec, pop) {
+    const p = rec.print;
+    const status = h('p', { class: 'refused', hidden: true });
+    const say = (t) => { status.textContent = t; status.hidden = !t; };
+    const files = h('input', { type: 'file', multiple: true, accept: '.3mf,.json', hidden: true, onchange: async () => {
+      const list = [...files.files], got = pickPrintFiles(list.map((f) => f.name));
+      files.value = '';
+      if (got.error) return say(got.error);
+      say('');
+      try {
+        const zip = {};
+        for (const f of list) if (f.name === got.tmf || got.receipts.includes(f.name)) zip[f.name] = new Uint8Array(await f.arrayBuffer());
+        rec.print = await api(`/api/models/${encodeURIComponent(this.name)}/${rec.rev}/print`, { method: 'POST', body: zipSync(zip, { level: 0 }) });
+        this.renderBar();
+      } catch (e) { say(e.message); }
+    } });
+    const pick = PUBLIC ? null : h('button', { class: 'btn' + (p ? '' : ' primary'), onclick: () => files.click() }, p ? 'Replace…' : 'Choose the files…');
+    fill(pop, ...(p ? [
+      h('p', {}, printSummary(p)),
+      h('div', { class: 'row' }, h('a', { class: 'btn', href: p.url, download: p.name }, 'Download 3MF'),
+        PUBLIC ? null : h('button', { class: 'btn primary', onclick: () => this.printToSlicer(p, say) }, 'Send to slicer'), pick),
+      h('p', { class: 'note' }, 'The right way up, with the reliefs, slopes and chamfers that help it print. OrcaSlicer 2.5 or newer keeps your own printer, filament and presets.'),
+    ] : [
+      h('p', {}, 'In FreeCAD, use Export for Printing (Print Preflight). Then choose the .3mf and the .receipt.json from the <project>-print folder.'),
+      h('div', { class: 'row' }, pick),
+    ]), status, files);
+  }
+
+  async printToSlicer(p, say) {
+    try {
+      const r = await fetch(p.url);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      this.openInSlicer((await api(`/api/exports?filename=${encodeURIComponent(p.name)}`, { method: 'POST', body: await r.blob() })).url, p.name);
+    } catch (e) { say(`Send to slicer failed: ${e.message}`); }
   }
 
   // ---- solid from an STL (#44): fc-convert makes a checked .FCStd + .step; refusals show their reason ----------
@@ -1210,6 +1257,13 @@ class ModelPage {
     return { buf, filename, tris };
   }
 
+  openInSlicer(url, what) {
+    const link = slicerUrl(url);
+    window.__lastSlicerLink = link;
+    toast(`Opening OrcaSlicer with ${escapeHtml(what)}. Nothing happened? <a href="${url}" download>Download it</a> and use File → Import.`, 15000);
+    if (!window.__noSlicerLaunch) location.href = link;
+  }
+
   async sendToSlicer(node, toSlicer) {
     const wasExploded = this.viewer.explode;
     if (wasExploded) this.viewer.setExplode(0);
@@ -1224,10 +1278,7 @@ class ModelPage {
         return;
       }
       const r = await api(`/api/exports?filename=${encodeURIComponent(filename)}`, { method: 'POST', body: buf });
-      const link = slicerUrl(r.url);
-      window.__lastSlicerLink = link;
-      toast(`Opening OrcaSlicer with ${filename} (${tris.toLocaleString()} triangles). Nothing happened? <a href="${r.url}" download>Download it</a> and use File → Import.`, 15000);
-      if (!window.__noSlicerLaunch) location.href = link;
+      this.openInSlicer(r.url, `${filename} (${tris.toLocaleString()} triangles)`);
     } catch (e) {
       if (wasExploded) this.viewer.setExplode(wasExploded);
       toast('Export failed: ' + e.message);
