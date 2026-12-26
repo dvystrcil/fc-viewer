@@ -412,6 +412,22 @@ the name. **90 days after it was deleted, a model is removed for good** and its 
 **Trash** shows how long each one has left. `FC_VIEWER_TRASH_DAYS` sets another number of days,
 and `0` keeps deleted models for ever. The server looks when it starts and every 6 hours.
 
+### Print files (3MF)
+
+A FreeCAD revision can carry the 3MF made by **Export for Printing** in
+[Print Preflight](https://github.com/dvystrcil/fc-print-preflight). It holds the parts the right way up,
+with the pointed reliefs, slopes and chamfers that help them print. fc-viewer can't make those itself, so
+it keeps the file FreeCAD made.
+
+- **Add one:** `tools/push.py` sends it along when `<project>-print` is beside the project (`--no-print` leaves
+  it out). Or open the revision, click **Add 3MF**, and choose the `.3mf` and every `.receipt.json` from that folder.
+- **Use it:** the button now reads **3MF**: **Download 3MF** or **Send to slicer**.
+- **On the public server,** visitors can download the 3MF of a shared revision. The receipts, which hold your notes, stay private.
+- **It has to match.** A 3MF made from another version of the project is refused, and so is one with a part that
+  needs a fix. So is a 3MF saved by a slicer, because it can hold your presets.
+
+It is kept in `data/store/<name>/<rev>.print/`. **Send to slicer** and **Download STL** on a part still give the part as drawn.
+
 ## Pushing a revision from a script
 
 ```sh
@@ -596,6 +612,7 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
   imported themes offered read-only, no exports, and a start on a read-only store.
 - `test/test_bundle.py`: pushing a bundle, and the ones the server refuses (not a zip, no
   model file, a zip or a folder inside, a bad `bundle.json`).
+- `test/test_print.py` and `test/printfiles.test.mjs`: print files kept, replaced, refused and shared, and sent by `tools/push.py`
 - `test/test_solid.py`: Make solid against a stub fc-convert: off when unset, a solid stored
   beside its revision and made once, a refusal stored and shown then retried with repair,
   `scale` passed on, a non-STL `400`, a busy or broken converter `503`/`502` with nothing
@@ -611,6 +628,7 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
 - `test/register.test.mjs` and `test/test_trash.py`: the Models page's search and paging, and
   deleting and restoring a model.
 - `test/test_themes.py`: saving, listing and deleting imported themes, and what is refused.
+- `tools/check-print.mjs`: print files end to end in a headless browser, on the LAN and the public server
 - `tools/check-solid.mjs` + `tools/check_solid_fc.py`: Make solid end to end in a headless
   browser against a running fc-viewer and fc-convert (upload, convert, download both files,
   a refused mesh retried with repair), then each download opened in FreeCAD as one valid
