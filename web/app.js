@@ -957,8 +957,15 @@ class ModelPage {
       try {
         const zip = {};
         for (const f of list) if (f.name === got.tmf || got.receipts.includes(f.name)) zip[f.name] = new Uint8Array(await f.arrayBuffer());
-        rec.print = await api(`/api/models/${encodeURIComponent(this.name)}/${rec.rev}/print`, { method: 'POST', body: zipSync(zip, { level: 0 }) });
-        this.renderBar();
+        const body = zipSync(zip, { level: 0 });
+        const send = async (q) => {
+          const r = await fetch(`/api/models/${encodeURIComponent(this.name)}/${rec.rev}/print${q}`, { method: 'POST', body });
+          const j = await r.json().catch(() => ({}));
+          if (r.ok) { rec.print = j; this.renderBar(); return; }
+          say(j.error || `HTTP ${r.status}`);
+          if (j.made_from) status.append(h('br'), 'Is this revision an assembly of those parts? ', h('button', { class: 'btn', onclick: () => send('?assembly=1').catch((e) => say(e.message)) }, 'Add it'));
+        };
+        await send('');
       } catch (e) { say(e.message); }
     } });
     const pick = PUBLIC ? null : h('button', { class: 'btn' + (p ? '' : ' primary'), onclick: () => files.click() }, p ? 'Replace…' : 'Choose the files…');

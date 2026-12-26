@@ -6,10 +6,11 @@
 Prints "fc-viewer: OK <name> r<n>: <url>" (or "... unchanged" when the file equals the latest revision).
 For a FreeCAD project with a <project>-print folder beside it (Print Preflight's Export for Printing), the 3MF in it goes
 along, unless it was made from another version of the project. --no-print leaves it out.
+For an assembly, --print-from part.FCStd sends the 3MF of a part in it, from that part's own project.
 
 Without the 3MF, the same as: curl --data-binary @<file> "<url>/api/models/<name>?filename=<file>&message=<message>"
 """
-import argparse, io, json, os, sys, urllib.error, urllib.parse, urllib.request, zipfile
+import argparse, hashlib, io, json, os, sys, urllib.error, urllib.parse, urllib.request, zipfile
 
 
 def push(url, name, path, message):
@@ -38,9 +39,17 @@ def print_files(path):
     return out.getvalue()
 
 
-def push_print(url, name, rev, data):
+def stale(path, data):
+    """is this export from another version of the project at `path`?"""
+    with open(path, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        return any(json.loads(z.read(n)).get("project_sha256") != sha for n in z.namelist() if n.endswith(".receipt.json"))
+
+
+def push_print(url, name, rev, data, assembly=False):
     """"" when the server took the 3MF, else why not"""
-    req = urllib.request.Request(f"{url.rstrip('/')}/api/models/{urllib.parse.quote(name, safe='')}/{rev}/print", data=data, method="POST",
+    req = urllib.request.Request(f"{url.rstrip('/')}/api/models/{urllib.parse.quote(name, safe='')}/{rev}/print{'?assembly=1' if assembly else ''}", data=data, method="POST",
                                  headers={"Content-Type": "application/zip"})
     try:
         with urllib.request.urlopen(req):
@@ -57,14 +66,19 @@ def main(argv=None):
     ap.add_argument("name"); ap.add_argument("file")
     ap.add_argument("-m", "--message", default="")
     ap.add_argument("--url", default=os.environ.get("FC_VIEWER_URL", "http://localhost:8642"))
+    ap.add_argument("--print-from", metavar="PART.FCStd", help="for an assembly: send the 3MF of this part's own project")
     ap.add_argument("--no-print", action="store_true", help="leave out the 3MF in <project>-print")
     a = ap.parse_args(argv)
-    prints = None if a.no_print else print_files(a.file)
+    part = a.print_from
+    prints = None if a.no_print else print_files(part or a.file)
+    why = ""
+    if part and not a.no_print:
+        why = f"no 3MF in the -print folder beside {part}" if not prints else f"{part} was saved after the export: export it again" if stale(part, prints) else ""
     r = push(a.url, a.name, a.file, a.message)
     link = f"{a.url.rstrip('/')}/#/m/{urllib.parse.quote(a.name, safe='')}/{r['rev']}"
     print(f"fc-viewer: OK {a.name} r{r['rev']}: {link}" + (" (unchanged)" if r.get("unchanged") else ""))
-    if prints:
-        why = push_print(a.url, a.name, r["rev"], prints)
+    if prints or why:
+        why = why or push_print(a.url, a.name, r["rev"], prints, bool(part))
         print(f"fc-viewer: 3MF not sent: {why}" if why else f"fc-viewer: OK r{r['rev']} with its 3MF")
     return 0
 

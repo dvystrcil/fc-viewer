@@ -15,5 +15,6 @@ test('what is missing is said', () => {
 
 test('the summary names only what the file sets', () => {
   assert.equal(printSummary({ parts: ['A'], layer_height: 0.2, supports: false }), '1 part · 0.2 mm layers');
+  assert.equal(printSummary({ parts: ['A'], layer_height: 0.2, supports: false, made_from: ['a.FCStd', 'b.FCStd'] }), '1 part · 0.2 mm layers · from a.FCStd, b.FCStd');
   assert.equal(printSummary({ parts: ['A', 'B'], layer_height: null, supports: true }), '2 parts · supports on');
 });
