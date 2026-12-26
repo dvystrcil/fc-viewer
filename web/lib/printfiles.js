@@ -12,5 +12,5 @@ export function pickPrintFiles(names) {
 /** one line about a revision's print files */
 export function printSummary(p) {
   const n = p.parts.length;
-  return [`${n} part${n === 1 ? '' : 's'}`, p.layer_height ? `${p.layer_height} mm layers` : null, p.supports ? 'supports on' : null].filter(Boolean).join(' · ');
+  return [`${n} part${n === 1 ? '' : 's'}`, p.layer_height ? `${p.layer_height} mm layers` : null, p.supports ? 'supports on' : null, p.made_from ? `from ${p.made_from.join(', ')}` : null].filter(Boolean).join(' · ');
 }

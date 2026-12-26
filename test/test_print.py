@@ -64,8 +64,8 @@ def mf(extra=()):
     return zipped({n: b"<x/>" for n in (*MEMBERS, *extra)})
 
 
-def receipt(project=FC, **k):
-    return dict({"project_sha256": hashlib.sha256(project).hexdigest(), "part": "Hook", "result": "OK", "note": {"why_up": "private words"},
+def receipt(content=FC, **k):
+    return dict({"project_sha256": hashlib.sha256(content).hexdigest(), "part": "Hook", "result": "OK", "note": {"why_up": "private words"},
                  "profile": {"layer_height": 0.2}, "warns": []}, **k)
 
 
@@ -114,6 +114,28 @@ class Print(unittest.TestCase):
             self.assertEqual(st, 409)
             self.assertIn("another version of the project", got["error"])
         self.assertNotIn("print", self.rev())
+
+    def test_an_assembly_can_carry_the_3mf_of_a_part_in_it(self):
+        """the part has a project of its own, so its receipt can't name the assembly's checksum"""
+        files = folder(receipts=[receipt(b"the part", project="part.FCStd")])
+        st, got = self.add(files)
+        self.assertEqual((st, got["made_from"]), (409, ["part.FCStd"]))
+        st, got = self.c.post("/api/models/hook/1/print?assembly=1", zipped(files))
+        self.assertEqual((st, got["made_from"]), (201, ["part.FCStd"]))
+        self.assertEqual(self.rev()["print"]["made_from"], ["part.FCStd"])
+
+    def test_a_kit_can_carry_one_plate_with_parts_of_several_projects(self):
+        """the magnet press: the anvil, the plug and the press each have a project"""
+        rs = [receipt(b"plug", project="plug.FCStd", part="Plug"), receipt(b"anvil", project="anvil.FCStd", part="Anvil"), receipt()]
+        st, got = self.c.post("/api/models/hook/1/print?assembly=1", zipped(folder(receipts=rs)))
+        self.assertEqual((st, got["made_from"], got["parts"]), (201, ["anvil.FCStd", "plug.FCStd"], ["Plug", "Anvil", "Hook"]))
+
+    def test_an_older_export_of_the_same_project_is_no_assembly(self):
+        for rs in ([receipt(b"older", project="hook.FCStd")], [receipt(b"older", project="HOOK.fcstd")], [receipt(b"older")], [receipt(b"a", project="a.FCStd"), receipt(b"older", project="hook.FCStd")]):
+            st, got = self.c.post("/api/models/hook/1/print?assembly=1", zipped(folder(receipts=rs)))
+            self.assertEqual(st, 409)
+            self.assertNotIn("made_from", got)
+        self.assertNotIn("made_from", self.add()[1])
 
     def test_a_part_with_something_to_fix_is_refused(self):
         st, got = self.add(folder(receipts=[receipt(result="FAILED")]))
@@ -181,6 +203,21 @@ class Print(unittest.TestCase):
         self.assertIn("3MF not sent", out)
         self.assertIn("another version", out)
         self.assertNotIn("print", self.rev())
+
+    def test_push_takes_the_3mf_from_the_parts_own_project(self):
+        part = os.path.join(self.dir, "part.FCStd")
+        os.makedirs(os.path.join(self.dir, "part-print"))
+        for n, d in (("part.FCStd", b"the part"), ("part-print/part.3mf", mf()), ("part-print/part.receipt.json", json.dumps(receipt(b"the part", project="part.FCStd")).encode())):
+            with open(os.path.join(self.dir, n), "wb") as f:
+                f.write(d)
+        self.assertIn("with its 3MF", self.push(None, "--print-from", part)[1])
+        self.assertEqual(self.rev()["print"]["made_from"], ["part.FCStd"])
+        with open(part, "wb") as f:
+            f.write(b"the part, saved again")
+        code, out = self.push(None, "--print-from", part)
+        self.assertIn("3MF not sent", out)
+        self.assertIn("export it again", out)
+        self.assertIn("3MF not sent", self.push(None, "--print-from", os.path.join(self.dir, "none.FCStd"))[1])
 
     def test_push_leaves_it_out_when_asked(self):
         self.assertNotIn("3MF", self.push(folder(), "--no-print")[1])

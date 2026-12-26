@@ -68,8 +68,11 @@ Print files, made by Print Preflight's Export for Printing (https://github.com/d
                                            201; it replaces an earlier one. 409 when a receipt is for another version of the
                                            project, or says that a part needs a fix. 400 for a 3MF that holds more than shapes:
                                            one saved by a slicer has its owner's presets in it.
+                                           An assembly's parts have projects of their own: then the 409 carries "made_from", their
+                                           file names, and ?assembly=1 takes the 3MF. Never for the revision's own file name.
   GET  /api/models/<name>/<rev>/print/<name>-r<rev>.3mf   download it; the public mode too, for a public revision
-  A revision with one carries "print": {"name", "url", "size", "parts", "layer_height", "supports"}.
+  A revision with one carries "print": {"name", "url", "size", "parts", "layer_height", "supports"},
+  and "made_from", [file name], when parts came from projects of their own.
 """
 import argparse
 import concurrent.futures
@@ -193,7 +196,10 @@ class BadRequest(Exception):
 
 
 class Conflict(Exception):
-    """the request is well formed, but does not fit what is stored"""
+    """the request is well formed, but does not fit what is stored; `more` goes into the answer"""
+    def __init__(self, msg, **more):
+        super().__init__(msg)
+        self.more = more
 
 
 def vendor_version(name):
@@ -505,10 +511,15 @@ class Store:
         except (FileNotFoundError, NotADirectoryError):
             return None
 
-    def set_print(self, name, rec, tmf, data, receipts):
+    def set_print(self, name, rec, tmf, data, receipts, assembly=False):
         """keep a 3MF for a revision; raises Conflict when it isn't this revision's, or a part needs a fix"""
-        if any(r.get("project_sha256") != rec["sha256"] for r in receipts):
+        others = [r for r in receipts if r.get("project_sha256") != rec["sha256"]]
+        names = [r["project"].replace("\\", "/").rsplit("/", 1)[-1][:120] if isinstance(r.get("project"), str) else "" for r in others]
+        if any(not n or safe_filename(n).lower() == safe_filename(rec["filename"]).lower() for n in names):
             raise Conflict(f"this 3MF was made from another version of the project than r{rec['rev']}: save the project, export it again, then push both")
+        made_from = sorted(set(names))
+        if made_from and not assembly:
+            raise Conflict(f"this 3MF was made from {', '.join(made_from)}, not from {rec['filename']}", made_from=made_from)
         bad = [str(r.get("part")) for r in receipts if r.get("result") != "OK"]
         if bad:
             raise Conflict(f"the export says that these parts need a fix: {', '.join(bad)}")
@@ -517,6 +528,8 @@ class Store:
         supports = any((r.get("note") or {}).get("support") == "slicer" and any(f.get("rule") == "air" for f in r.get("warns") or []) for r in receipts)
         info = {"name": fn, "url": f"/api/models/{urllib.parse.quote(name, safe='')}/{rec['rev']}/print/{fn}", "size": len(data),
                 "parts": [str(r.get("part")) for r in receipts], "layer_height": heights.pop() if len(heights) == 1 else None, "supports": supports}
+        if made_from:
+            info["made_from"] = made_from
         d = self._print_dir(name, rec["rev"])
         with self.lock:
             tmp = tempfile.mkdtemp(prefix=".print-", dir=self._dir(name))
@@ -1192,9 +1205,9 @@ class Handler(BaseHTTPRequestHandler):
                 if rec["ext"] != "fcstd":
                     return self.error(400, f"print files go with a FreeCAD project (this revision is .{rec['ext']})")
                 try:
-                    return self.send_json(self.store.set_print(parts[2], rec, *read_print_files(body)), 201)
+                    return self.send_json(self.store.set_print(parts[2], rec, *read_print_files(body), assembly=query.get("assembly") == "1"), 201)
                 except Conflict as e:
-                    return self.error(409, str(e))
+                    return self.send_json({"error": str(e), **e.more}, 409)
             if parts[:2] == ["api", "models"] and len(parts) == 5 and parts[4] == "thumbnail":
                 if not self.store.revisions(parts[2]):
                     return self.error(404, "no such name")

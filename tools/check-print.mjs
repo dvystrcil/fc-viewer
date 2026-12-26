@@ -51,6 +51,15 @@ await page.setInputFiles('.print-ctl input[type=file]', files);
 await page.waitForFunction(() => /another version/.test(document.querySelector('.print-ctl .pop').textContent));
 check(true, 'the 3MF is refused on another version of the project');
 
+const other = files.filter((f) => /\.(3mf|receipt\.json)$/.test(f)).map((f) => ({ name: path.basename(f), mimeType: 'application/octet-stream', buffer: f.endsWith('.json')
+  ? Buffer.from(JSON.stringify({ ...JSON.parse(fs.readFileSync(f)), project: 'part.FCStd', project_sha256: 'x' })) : fs.readFileSync(f) }));
+await page.setInputFiles('.print-ctl input[type=file]', other);
+await page.click('.print-ctl button:has-text("Add it")');
+await page.waitForSelector('.print-ctl a:has-text("Download 3MF")');
+check(/from part\.FCStd/.test(await pop()), 'an assembly takes the 3MF of a part, and names its project');
+if (shots) await page.screenshot({ path: `${shots}-assembly.png` });
+await page.reload();
+
 if (pub) {
   await fetch(`${base}/api/models/${name}/meta`, { method: 'PUT', body: JSON.stringify({ public: [1, 2] }) });
   await open(pub, 1);
@@ -58,7 +67,9 @@ if (pub) {
   const b = await page.$$eval('.print-ctl .pop .btn', (x) => x.map((e) => e.textContent));
   check(b.join() === 'Download 3MF', `the public page offers only the download: ${b.join()}`);
   if (shots) await page.screenshot({ path: `${shots}-public.png` });
-  await open(pub, 2);
+  await post(`?filename=${path.basename(project)}`, Buffer.concat([fs.readFileSync(project), Buffer.from('y')]));   // r3: no 3MF
+  await fetch(`${base}/api/models/${name}/meta`, { method: 'PUT', body: JSON.stringify({ public: [1, 3] }) });
+  await open(pub, 3);
   check(!(await page.$('.print-ctl')), 'a revision without a 3MF shows nothing there');
 }
 await fetch(`${base}/api/models/${name}`, { method: 'DELETE' });
