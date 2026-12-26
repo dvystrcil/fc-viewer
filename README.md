@@ -459,6 +459,32 @@ quaternion; `null` clears it), `POST /api/exports?filename=<f>.stl` and `GET /ex
 Themes: `POST /api/themes` with `{"extension": "publisher.extension", "label", "name", "type":
 "light"|"dark", "colors": {…}}` stores a theme (201). Also `GET /api/themes`, and `GET|DELETE /api/themes/<id>`.
 
+## Assemblies that link to other files
+
+In FreeCAD, an assembly can link to parts that are in files of their own (`App::Link`: **Make Link**
+in the toolbar, or **Insert Component** in the Assembly workbench). Then a changed part changes in every
+assembly that uses it. Push such an assembly with `tools/push.py`:
+
+```sh
+python3 tools/push.py stand ~/cad/stand/stand.FCStd -m "longer leg"
+# fc-viewer: stand/stand.FCStd links to parts/leg.FCStd, sub/pair.FCStd: sending them together
+# fc-viewer: OK stand r4: http://localhost:8642/#/m/stand/4
+```
+
+- It finds every linked file, also through a sub-assembly, and sends them as one revision. A file that
+  is linked twice goes once. When a linked file isn't there, it sends nothing and names the file.
+- The page draws each link where FreeCAD puts it: with the link's placement, **Link Transform**, scale and
+  elements (a link array). In the tree, a link holds the part it links to.
+- A linked file's [licence](#licence) goes on its parts, when it isn't the assembly's own.
+- Pushing the same files again makes no new revision. A change in any linked file does.
+- **The zip keeps the folders** that the files have to each other, from the innermost folder that holds them all. So
+  a downloaded revision opens in FreeCAD: unpack it, and open the assembly. People who can download the revision
+  see those folder names, on a public server too.
+- **The assembly on its own** (the push form, `curl`) has no linked parts to draw. The page then says
+  how many are missing, and from which files.
+- **By hand:** a `.zip` of the `.FCStd` files in their folders, with a `bundle.json` that names the
+  assembly: `{"assembly": "stand/stand.FCStd"}`.
+
 ## Bundles
 
 A machine is often several files: the frame in one, the electronics box in another, both
