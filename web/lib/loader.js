@@ -155,7 +155,7 @@ async function loadStl(bytes) {
 async function loadBundle(bytes, onProgress) {
   const files = unzipSync(bytes);
   const assembly = bundleAssembly(files);
-  if (assembly) return loadFcstd(files, assembly, onProgress);
+  if (assembly) return { ...await loadFcstd(files, assembly, onProgress), assembly };
   const entries = bundleEntries(files);
   const roots = [], parts = [], missing = [];
   let before = 0;

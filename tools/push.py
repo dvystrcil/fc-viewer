@@ -7,6 +7,7 @@ Prints "fc-viewer: OK <name> r<n>: <url>" (or "... unchanged" when the file equa
 An assembly that links to parts in other FreeCAD files (App::Link) goes with those files, as one zip that keeps their folders.
 For a FreeCAD project with a <project>-print folder beside it (Print Preflight's Export for Printing), the 3MF in it goes
 along, unless it was made from another version of the project. --no-print leaves it out.
+An assembly's plate, in <assembly>-plate (Print Preflight's Make a Plate), goes along the same way.
 For an assembly, --print-from part.FCStd sends the 3MF of a part in it, from that part's own project.
 
 Without links and 3MF, the same as: curl --data-binary @<file> "<url>/api/models/<name>?filename=<file>&message=<message>"
@@ -80,16 +81,16 @@ def push(url, name, path, message):
         raise SystemExit(f"fc-viewer: HTTP {e.code} {e.read()[:300]!r}")
 
 
-def print_files(path):
-    """a zip of the 3MF and the receipts in <project>-print beside a FreeCAD project, or None"""
+def print_files(path, folder="-print"):
+    """a zip of the 3MF and the receipts in <project>-print (or -plate, with its list) beside a FreeCAD project, or None"""
     stem, ext = os.path.splitext(path)
-    folder = stem + "-print"
+    folder = stem + folder
     if ext.lower() != ".fcstd" or not os.path.isfile(os.path.join(folder, os.path.basename(stem) + ".3mf")):
         return None
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as z:
         for n in sorted(os.listdir(folder)):
-            if n == os.path.basename(stem) + ".3mf" or n.endswith(".receipt.json"):
+            if n == os.path.basename(stem) + ".3mf" or n.endswith((".receipt.json", ".plate.json")):
                 z.write(os.path.join(folder, n), n)
     return out.getvalue()
 
@@ -99,7 +100,8 @@ def stale(path, data):
     with open(path, "rb") as f:
         sha = hashlib.sha256(f.read()).hexdigest()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
-        return any(json.loads(z.read(n)).get("project_sha256") != sha for n in z.namelist() if n.endswith(".receipt.json"))
+        lists = [n for n in z.namelist() if n.endswith(".plate.json")]      # a plate names its assembly there; its receipts name the parts
+        return any(json.loads(z.read(n)).get("project_sha256") != sha for n in lists or z.namelist() if n.endswith(".json"))
 
 
 def push_print(url, name, rev, data, assembly=False):
@@ -122,10 +124,11 @@ def main(argv=None):
     ap.add_argument("-m", "--message", default="")
     ap.add_argument("--url", default=os.environ.get("FC_VIEWER_URL", "http://localhost:8642"))
     ap.add_argument("--print-from", metavar="PART.FCStd", help="for an assembly: send the 3MF of this part's own project")
-    ap.add_argument("--no-print", action="store_true", help="leave out the 3MF in <project>-print")
+    ap.add_argument("--no-print", action="store_true", help="leave out the 3MF in <project>-print or <assembly>-plate")
     a = ap.parse_args(argv)
     part = a.print_from
-    prints = None if a.no_print else print_files(part or a.file)
+    found = [] if a.no_print else [p for p in ([print_files(part)] if part else [print_files(a.file, "-plate"), print_files(a.file)]) if p]
+    prints = next((p for p in found if not stale(part or a.file, p)), found[0] if found else None)
     why = ""
     if part and not a.no_print:
         why = f"no 3MF in the -print folder beside {part}" if not prints else f"{part} was saved after the export: export it again" if stale(part, prints) else ""
