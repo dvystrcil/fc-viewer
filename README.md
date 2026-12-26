@@ -427,6 +427,11 @@ it keeps the file FreeCAD made.
   needs a fix. So is a 3MF saved by a slicer, because it can hold your presets.
 - **An assembly** can carry a 3MF of parts that have projects of their own: `tools/push.py <name> assembly.FCStd --print-from part.FCStd`,
   or **Add it** when the page asks. The page then names those projects. fc-viewer can't check that the assembly holds those versions of the parts.
+- **A plate for a whole assembly:** save the assembly, click **Make a Plate** in Print Preflight, then push the assembly.
+  `tools/push.py` sends the 3MF in `<assembly>-plate` along. The page counts every part on the plate. Nothing is asked:
+  the plate names the version of the assembly it was made for, and it is refused for any other version.
+- **[A linked assembly](#assemblies-that-link-to-other-files)** holds its parts' projects, so there fc-viewer does check them: a 3MF from another
+  version of a part is refused.
 
 It is kept in `data/store/<name>/<rev>.print/`. **Send to slicer** and **Download STL** on a part still give the part as drawn.
 

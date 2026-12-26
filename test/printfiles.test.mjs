@@ -7,6 +7,11 @@ test('the whole print folder can be chosen', () => {
   assert.deepEqual(pickPrintFiles(['a.3mf', 'a-X.receipt.json', 'a-Y.receipt.json']).receipts.length, 2);
 });
 
+test('a plate goes with the list of what is on it', () => {
+  assert.deepEqual(pickPrintFiles(['s.3mf', 'leg.receipt.json', 'arm.receipt.json', 's.plate.json', 'x.txt']),
+    { tmf: 's.3mf', receipts: ['leg.receipt.json', 'arm.receipt.json', 's.plate.json'] });
+});
+
 test('what is missing is said', () => {
   assert.match(pickPrintFiles(['a.receipt.json']).error, /3MF too/);
   assert.match(pickPrintFiles(['a.3mf']).error, /receipt too/);

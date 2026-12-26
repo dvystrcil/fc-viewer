@@ -939,7 +939,7 @@ class ModelPage {
 
   // ---- print files: the 3MF from Print Preflight, beside a FreeCAD revision ------------------------------------
   printControl(rec) {
-    if (rec.ext !== 'fcstd' || (PUBLIC && !rec.print)) return null;
+    if (!(rec.ext === 'fcstd' || (this.primary?.rev === rec.rev && this.primary.assembly) || rec.print) || (PUBLIC && !rec.print)) return null;
     const pop = h('div', { class: 'pop' });
     return h('details', { class: 'solid-ctl print-ctl', open: this.printOpen === rec.rev,
       ontoggle: (e) => { this.printOpen = e.target.open ? rec.rev : null; if (e.target.open) this.renderPrint(rec, pop); } },
@@ -976,7 +976,7 @@ class ModelPage {
         PUBLIC ? null : h('button', { class: 'btn primary', onclick: () => this.printToSlicer(p, say) }, 'Send to slicer'), pick),
       h('p', { class: 'note' }, 'The right way up, with the reliefs, slopes and chamfers that help it print. OrcaSlicer 2.5 or newer keeps your own printer, filament and presets.'),
     ] : [
-      h('p', {}, 'In FreeCAD, use Export for Printing (Print Preflight). Then choose the .3mf and the .receipt.json from the <project>-print folder.'),
+      h('p', {}, 'In FreeCAD, use Export for Printing (Print Preflight). Then choose the .3mf and the .receipt.json from the <project>-print folder. For an assembly, use Make a Plate, and choose every file in the <assembly>-plate folder.'),
       h('div', { class: 'row' }, pick),
     ]), status, files);
   }

@@ -72,6 +72,9 @@ Print files, made by Print Preflight's Export for Printing (https://github.com/d
                                            one saved by a slicer has its owner's presets in it.
                                            An assembly's parts have projects of their own: then the 409 carries "made_from", their
                                            file names, and ?assembly=1 takes the 3MF. Never for the revision's own file name.
+                                           A linked assembly's zip holds its parts' projects, so they are matched by checksum.
+                                           Make a Plate's <assembly>.plate.json may go along: it names the assembly's version
+                                           and how many of each part are on the plate, so nothing is asked.
   GET  /api/models/<name>/<rev>/print/<name>-r<rev>.3mf   download it; the public mode too, for a public revision
   A revision with one carries "print": {"name", "url", "size", "parts", "layer_height", "supports"},
   and "made_from", [file name], when parts came from projects of their own.
@@ -302,8 +305,23 @@ def safe_filename(name, default="part.stl"):
 PRINT_MEMBERS = {"[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model"}  # all that Export for Printing writes in a 3MF
 
 
+def read_plate(data, tmf, receipts):
+    """a .plate.json (Make a Plate's list of what is on it) that belongs to this 3MF and these receipts, both as bytes. Raises BadRequest."""
+    try:
+        p = json.loads(data)
+        rows = p["parts"]
+        ok = (rows and p["plate_sha256"] == hashlib.sha256(tmf).hexdigest() and isinstance(p["project_sha256"], str)
+              and all(type(r["count"]) is int and 1 <= r["count"] <= 999 for r in rows)
+              and sorted(r["receipt_sha256"] for r in rows) == sorted(hashlib.sha256(b).hexdigest() for b in receipts))
+    except (ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise BadRequest("print files: the .plate.json is not the list of this 3MF and these receipts. Send the whole <assembly>-plate folder")
+    return {"project_sha256": p["project_sha256"], "parts": [str(r.get("part")) for r in rows for _ in range(r["count"])]}
+
+
 def read_print_files(data):
-    """(the 3MF's name, its bytes, [receipt]) from a zip of print files. Raises BadRequest."""
+    """(the 3MF's name, its bytes, [receipt], the plate or None) from a zip of print files. Raises BadRequest."""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             infos = [i for i in z.infolist() if not i.is_dir()]
@@ -312,7 +330,7 @@ def read_print_files(data):
             files = {i.filename: z.read(i) for i in infos}
     except (zipfile.BadZipFile, ValueError, RuntimeError, NotImplementedError, zlib.error) as e:
         raise BadRequest(f"print files: not a readable zip ({e})")
-    receipts, tmf = [], []
+    receipts, tmf, lists = [], [], []
     for n, b in files.items():
         if n.endswith(".receipt.json"):
             try:
@@ -324,6 +342,8 @@ def read_print_files(data):
             receipts.append(r)
         elif n.lower().endswith(".3mf"):
             tmf.append(n)
+        elif n.endswith(".plate.json"):
+            lists.append(b)
         else:
             raise BadRequest(f"print files: unexpected file {n!r}")
     if len(tmf) != 1:
@@ -337,7 +357,10 @@ def read_print_files(data):
         raise BadRequest(f"print files: {tmf[0]} is not a 3MF")
     if inside != PRINT_MEMBERS:
         raise BadRequest("print files: this 3MF is not the one from Export for Printing. One saved by a slicer can hold your presets")
-    return tmf[0], files[tmf[0]], receipts
+    if len(lists) > 1:
+        raise BadRequest("print files: give one .plate.json")
+    plate = read_plate(lists[0], files[tmf[0]], [b for n, b in files.items() if n.endswith(".receipt.json")]) if lists else None
+    return tmf[0], files[tmf[0]], receipts, plate
 
 
 class Store:
@@ -538,14 +561,37 @@ class Store:
         except (FileNotFoundError, NotADirectoryError):
             return None
 
-    def set_print(self, name, rec, tmf, data, receipts, assembly=False):
+    def projects(self, name, rec):
+        """the FreeCAD projects in a revision, [(file name, sha256)], its own first: one, or a linked assembly's. [] when it's something else"""
+        if rec["ext"] == "fcstd":
+            return [(rec["filename"], rec["sha256"])]
+        if rec["ext"] != "zip":
+            return []
+        with zipfile.ZipFile(os.path.join(self._dir(name), f"{rec['rev']}.zip")) as z:
+            man = json.loads(z.read(BUNDLE_MANIFEST)) if BUNDLE_MANIFEST in z.namelist() else {}
+            if "assembly" not in man:
+                return []
+            out = []
+            for n in sorted((n for n in z.namelist() if n.lower().endswith(".fcstd")), key=lambda n: n != man["assembly"]):
+                with z.open(n) as f:
+                    out.append((n.rsplit("/", 1)[-1], hashlib.file_digest(f, "sha256").hexdigest()))
+            return out
+
+    def set_print(self, name, rec, tmf, data, receipts, plate=None, assembly=False):
         """keep a 3MF for a revision; raises Conflict when it isn't this revision's, or a part needs a fix"""
-        others = [r for r in receipts if r.get("project_sha256") != rec["sha256"]]
+        own = self.projects(name, rec)
+        if not own:
+            raise BadRequest(f"print files go with a FreeCAD project or a linked assembly (this revision is .{rec['ext']})")
+        if plate and plate["project_sha256"] != own[0][1]:
+            raise Conflict(f"this plate was made from another version of the assembly than r{rec['rev']}: save the assembly, click Make a Plate again, then push")
+        others = [r for r in receipts if r.get("project_sha256") not in {s for _, s in own}]
         names = [r["project"].replace("\\", "/").rsplit("/", 1)[-1][:120] if isinstance(r.get("project"), str) else "" for r in others]
-        if any(not n or safe_filename(n).lower() == safe_filename(rec["filename"]).lower() for n in names):
-            raise Conflict(f"this 3MF was made from another version of the project than r{rec['rev']}: save the project, export it again, then push both")
+        inside = {safe_filename(n).lower() for n, _ in own}
+        if old := [n for n in names if not n or safe_filename(n).lower() in inside]:
+            what = f"{old[0]} than the one in" if old[0] and len(own) > 1 else "the project than"
+            raise Conflict(f"this 3MF was made from another version of {what} r{rec['rev']}: save the project, export it again, then push both")
         made_from = sorted(set(names))
-        if made_from and not assembly:
+        if made_from and not assembly and not plate:
             raise Conflict(f"this 3MF was made from {', '.join(made_from)}, not from {rec['filename']}", made_from=made_from)
         bad = [str(r.get("part")) for r in receipts if r.get("result") != "OK"]
         if bad:
@@ -554,7 +600,7 @@ class Store:
         heights = {(r.get("profile") or {}).get("layer_height") for r in receipts}
         supports = any((r.get("note") or {}).get("support") == "slicer" and any(f.get("rule") == "air" for f in r.get("warns") or []) for r in receipts)
         info = {"name": fn, "url": f"/api/models/{urllib.parse.quote(name, safe='')}/{rec['rev']}/print/{fn}", "size": len(data),
-                "parts": [str(r.get("part")) for r in receipts], "layer_height": heights.pop() if len(heights) == 1 else None, "supports": supports}
+                "parts": plate["parts"] if plate else [str(r.get("part")) for r in receipts], "layer_height": heights.pop() if len(heights) == 1 else None, "supports": supports}
         if made_from:
             info["made_from"] = made_from
         d = self._print_dir(name, rec["rev"])
@@ -1080,7 +1126,7 @@ class Handler(BaseHTTPRequestHandler):
                                  **({} if pub else {"public": r["rev"] in shown, "solid": self.solid_state(name, r)}))
                             for r in revs]
                     for r in revs:
-                        if r["ext"] == "fcstd" and (info := self.store.print_info(name, r["rev"])):
+                        if r["ext"] in ("fcstd", "zip") and (info := self.store.print_info(name, r["rev"])):
                             r["print"] = info
                     return self.send_json({"name": name, "revisions": revs, "meta": self.visible_meta(name)})
                 if len(parts) == 4 and parts[3] == "meta":
@@ -1229,8 +1275,6 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.read_body(MAX_PRINT)
                 if not rec:
                     return self.error(404, "no such revision")
-                if rec["ext"] != "fcstd":
-                    return self.error(400, f"print files go with a FreeCAD project (this revision is .{rec['ext']})")
                 try:
                     return self.send_json(self.store.set_print(parts[2], rec, *read_print_files(body), assembly=query.get("assembly") == "1"), 201)
                 except Conflict as e:
