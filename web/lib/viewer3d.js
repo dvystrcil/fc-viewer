@@ -5,7 +5,6 @@ import { VIEWS, viewUp } from './navcube.js';
 import { explodeOffset } from './explode.js';
 
 const DEFAULT_COLOR = [150, 158, 168];
-export const STATUS_COLORS = { same: 0xb9b4a8, moved: 0x8a5cd1, changed: 0xe5531a, added: 0x2e9e5b, removed: 0xc2304a };
 const SELECT = new THREE.Color(0x1e6bff);
 const CAP = new THREE.Color(0xe8b500);
 

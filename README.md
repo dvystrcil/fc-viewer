@@ -213,8 +213,10 @@ run `FreeCAD tools/make-examples.py` from the repo root for coloured parts, or
   `rN-1 → rN` side by side. In compare mode you pick A and B from the selects and switch
   between **Side by side** and **Overlay**.
   - In overlay, A is drawn as a grey ghost and its removed parts are drawn red.
-  - The legend counts each status. **ghost unchanged** fades the parts that did not change.
-  - The tree shows B's parts with a status dot, then a list headed "Removed since rA".
+  - Each status has a mark as well as a colour: `~` changed, `→` moved, `+` added, `−` removed, `=` same.
+  - The legend counts each status. Click one to fade every other part; click it again to
+    bring them back. **ghost unchanged** fades the parts that did not change.
+  - The tree shows B's parts with their status mark, then a list headed "Removed since rA".
   - Hide, isolate and select act on both sides at once.
 
 ![Compare r1 → r2 as an overlay: the Stop block moved, the Knob was added](docs/screens/07-compare-overlay.png)
@@ -626,6 +628,8 @@ npm test        # node --test 'test/*.test.mjs'  +  python3 -m unittest
   maths; the `.bms` parser.
 - `test/compare.test.mjs`: signatures and same/moved/changed/added/removed, and tolerance
   to tessellation noise.
+- `test/status-cues.test.mjs`: every compare status has its own readable mark, the legend pick
+  leaves only its parts solid, and error text reaches 4.5:1 in both built-in themes.
 - `test/slicer.test.mjs`: the `orcaslicer://` URL against Orca's regex, export file names,
   and the binary STL writer.
 - `test/theme.test.mjs`: JSONC stripping, colour parsing, the built-in themes, the VS Code

@@ -257,6 +257,17 @@ const clickMeasure = async (want, from) => {
     await open('#/m/demo-assembly/1..2?side');
     const qs = await page.evaluate(() => window.__viewer.viewer.slots.map((s) => s.root.quaternion.toArray()));
     check(qs.length === 2 && qs.every((q) => q.every((c, i) => Math.abs(c - after.q[i]) < 1e-12)), 'compare applies the orientation to both revisions');
+    // the compare statuses without colour: a mark in the tree, and the legend picks one status in 3D
+    await page.click('.row-t:has(.lbl:text-is("Tip")) .chev'); // the added Knob is in this closed group
+    const marks = await page.$$eval('.row-t .st', (els) => els.map((e) => `${e.textContent} ${e.getAttribute('aria-label')}`));
+    check(marks.includes('→ moved') && marks.includes('+ added') && marks.includes('= same'), 'tree rows show a mark per status', [...new Set(marks)].join(', '));
+    const solid = () => page.evaluate(() => { const v = window.__viewer; return [...new Set(v.loaded.flatMap((m) => m.parts.filter((p) => !p.mats[0].userData.ghost).map((p) => v.statusOf(p))))].sort().join(); });
+    const all = await solid();
+    await page.click('.legend button:has-text("added")');
+    const one = await solid();
+    const pressed = await page.getAttribute('.legend button:has-text("added")', 'aria-pressed');
+    await page.click('.legend button:has-text("added")');
+    check(one === 'added' && pressed === 'true' && all === await solid(), 'a click in the legend leaves one status solid, a second brings the rest back', `${all} -> ${one}`);
     // put it back
     await open('#/m/demo-assembly/2');
     await page.click('.toolbar.sub button:text-is("Reset")');

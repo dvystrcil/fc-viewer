@@ -1,9 +1,9 @@
 // fc-viewer front end: model register -> viewer (tree, section, explode, compare, send to slicer,
 // reorient, measure, pivot, navigator, themes, thumbnails).
 import * as THREE from 'three';
-import { Viewer3D, STATUS_COLORS } from './lib/viewer3d.js';
+import { Viewer3D } from './lib/viewer3d.js';
 import { loadModel, exportMeshes } from './lib/loader.js';
-import { partKeys, signature, diffParts } from './lib/compare.js';
+import { partKeys, signature, diffParts, statusStyle, STATUS_MARKS, STATUS_ORDER } from './lib/compare.js';
 import { slicerUrl, exportFilename, toBinaryStl, EXPORT_TESSELLATION } from './lib/slicer.js';
 import { BUILTIN, THEME_VARS, parseThemeText, vscodeToTheme } from './lib/theme.js';
 import { filterModels, homeHash, keptFor, paginate, parseHome, revisionUrl } from './lib/register.js';
@@ -35,11 +35,16 @@ const h = (tag, attrs = {}, ...kids) => {
 // instead, which drops null / undefined / false as h() does (fc-viewer#31; test/dom.test.mjs keeps it so).
 const fill = (el, ...kids) => el.replaceChildren(...kids.flat().filter((c) => c !== null && c !== undefined && c !== false));
 const ICON = {
+  globe: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.3"/><ellipse cx="8" cy="8" rx="2.8" ry="6.3"/><path d="M1.7 8h12.6"/></svg>',
   trash: '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9M6.7 7v4M9.3 7v4"/></svg>',
   eye: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 8s2.6-4.5 7-4.5S15 8 15 8s-2.6 4.5-7 4.5S1 8 1 8z"/><circle cx="8" cy="8" r="2"/></svg>',
   eyeOff: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 8s2.6-4.5 7-4.5S15 8 15 8s-2.6 4.5-7 4.5S1 8 1 8z" opacity=".45"/><path d="M2 14L14 2"/></svg>',
   iso: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="1.6" fill="currentColor"/></svg>',
 };
+
+// a compare status as its mark on its colour; attrs say it in words where no word stands beside it
+const statusMark = (st, attrs) => h('span', { class: `st ${st}`, ...attrs }, STATUS_MARKS[st]);
+const named = (st) => ({ role: 'img', 'aria-label': st, title: st });
 
 function ago(t) {
   const s = Date.now() / 1000 - t;
@@ -774,7 +779,8 @@ class ModelPage {
       const revs = h('div', { class: 'revs' }, this.revs.map((x) => h('button', {
         class: 'rev' + (x.rev === rec.rev ? ' on' : '') + (x.public ? ' pub' : ''),
         title: `${x.message || ''}\n${x.filename} · ${fmtDate(x.created)}${x.public ? '\npublic' : ''}`,
-        onclick: () => go(modelHash(this.name, x.rev)) }, `r${x.rev}`)));
+        onclick: () => go(modelHash(this.name, x.rev)) }, `r${x.rev}`,
+        x.public ? h('span', { class: 'globe', role: 'img', 'aria-label': 'public', html: ICON.globe }) : null)));
       const prev = this.revs.filter((x) => x.rev < rec.rev).pop() || this.revs.find((x) => x.rev > rec.rev);
       const share = PUBLIC ? null : h('button', { class: 'btn' + (rec.public ? ' pub on' : ''),
         title: rec.public ? `r${rec.rev} is shared by the public server: click to make it private` : `share r${rec.rev} on the public server (server.py --public)`,
@@ -882,24 +888,21 @@ class ModelPage {
     const status = diffParts(a.sigs, b.sigs);
     const counts = { changed: 0, moved: 0, added: 0, removed: 0, same: 0 };
     for (const s of status.values()) counts[s]++;
-    this.diff = { status, counts, keyOf, groupKeyOf, onlyChanges: this.diff?.onlyChanges ?? false };
+    const focus = counts[this.diff?.focus] ? this.diff.focus : null; // the status picked in the legend
+    this.diff = { status, counts, keyOf, groupKeyOf, onlyChanges: this.diff?.onlyChanges ?? false, focus };
   }
 
   statusOf(node) { return this.diff ? this.diff.status.get(this.diff.keyOf.get(node)) : null; }
 
   styleCompare() {
     if (!this.diff) { this.viewer.setStyle(0, null); this.viewer.paint(); return; }
-    const { onlyChanges } = this.diff;
+    const { onlyChanges, focus } = this.diff;
     const overlay = this.compare.mode === 'overlay';
     this.loaded.forEach((m, i) => {
       const style = new Map();
       for (const p of m.parts) {
         const st = this.statusOf(p);
-        if (!st) continue;
-        const isA = i === 0;
-        if (overlay && isA) { style.set(p, { color: st === 'removed' ? STATUS_COLORS.removed : 0x8f8a7d, ghost: st !== 'removed' }); continue; }
-        if (st === 'same') style.set(p, { color: STATUS_COLORS.same, ghost: onlyChanges });
-        else style.set(p, { color: STATUS_COLORS[st] });
+        if (st) style.set(p, statusStyle(st, { overlay, older: i === 0, onlyChanges, focus }));
       }
       this.viewer.setStyle(i, style);
     });
@@ -1113,7 +1116,7 @@ class ModelPage {
         if (this.expanded.has(n.id)) this.expanded.delete(n.id); else this.expanded.add(n.id);
         this.renderTreeBody(body);
       } }, isGroup ? '▶' : ''),
-      st ? h('span', { class: 'dot', style: `background:var(--${st})`, title: st }) : null,
+      st ? statusMark(st, named(st)) : null,
       h('span', { class: 'lbl' }, n.label || '(unnamed)'),
       isGroup ? h('span', { class: 'n' }, leavesOf(n).length) : null,
       h('button', { class: 'ic', title: 'isolate (double-click the row)', html: ICON.iso, onclick: (e) => { e.stopPropagation(); this.isolate(n); } }),
@@ -1130,7 +1133,7 @@ class ModelPage {
         rows.push(h('div', { class: 'section-lbl' }, `Removed since r${this.compare.a.rev}`));
         for (const n of removed) if (matches(n)) rows.push(h('div', { class: 'row-t' + (this.selected === n ? ' sel' : ''), style: 'padding-left:24px', title: this.diff.keyOf.get(n),
           onclick: () => this.select(this.selected === n ? null : n) },
-          h('span', { class: 'dot', style: 'background:var(--removed)' }), h('span', { class: 'lbl' }, n.label)));
+          statusMark('removed', named('removed')), h('span', { class: 'lbl' }, n.label)));
       }
     }
     fill(body, ...rows);
@@ -1153,7 +1156,10 @@ class ModelPage {
     if (this.diff) {
       const c = this.diff.counts;
       right.append(h('div', { class: 'legend' },
-        ...['changed', 'moved', 'added', 'removed', 'same'].map((s) => h('div', { class: 'li' }, h('span', { class: 'dot', style: `background:var(--${s})` }), s, h('span', { class: 'num' }, c[s]))),
+        ...STATUS_ORDER.map((s) => h('button', { class: 'li', disabled: !c[s], 'aria-pressed': String(this.diff.focus === s),
+          title: this.diff.focus === s ? 'show every part solid again' : `fade every part that is not ${s}`,
+          onclick: () => { this.diff.focus = this.diff.focus === s ? null : s; this.styleCompare(); this.renderOverlays(); } },
+        statusMark(s, { 'aria-hidden': 'true' }), s, h('span', { class: 'num' }, c[s]))),
         h('label', {}, h('input', { type: 'checkbox', checked: this.diff.onlyChanges, onchange: (e) => { this.diff.onlyChanges = e.target.checked; this.styleCompare(); } }), 'ghost unchanged')));
     }
     if (this.tool === 'measure') right.append(this.measurePanel());
