@@ -7,7 +7,7 @@
 
 export const THEME_VARS = [
   '--paper', '--paper-2', '--card', '--input', '--hover', '--ink', '--ink-2', '--ink-3', '--line', '--rule',
-  '--accent', '--accent-ink', '--accent-hover', '--accent-soft', '--link', '--select-bg', '--select-fg', '--focus', '--shadow',
+  '--accent', '--accent-ink', '--accent-hover', '--accent-soft', '--link', '--select-bg', '--select-fg', '--focus', '--shadow', '--error',
   '--viewport-top', '--viewport-bottom', '--viewport-dot',
 ];
 
@@ -16,7 +16,7 @@ export const BUILTIN = {
     '--paper': '#efece4', '--paper-2': '#e7e3d8', '--card': '#f7f5ef', '--input': '#f7f5ef', '--hover': '#e7e3d8',
     '--ink': '#1d1c19', '--ink-2': '#5f5b51', '--ink-3': '#8f8a7d', '--line': '#1d1c19', '--rule': '#d3cdbf',
     '--accent': '#e5531a', '--accent-ink': '#ffffff', '--accent-hover': '#c8430f', '--accent-soft': '#f6d9cb', '--link': '#e5531a',
-    '--select-bg': '#dbe6ff', '--select-fg': '#1d1c19', '--focus': '#1e6bff', '--shadow': 'rgba(29,28,25,.12)',
+    '--select-bg': '#dbe6ff', '--select-fg': '#1d1c19', '--focus': '#1e6bff', '--shadow': 'rgba(29,28,25,.12)', '--error': '#c2304a',
     '--viewport-top': '#efece4', '--viewport-bottom': '#e6e2d8', '--viewport-dot': 'rgba(29,28,25,.11)',
   },
   // panels dark; the 3D work area a mid-grey gradient (like Fusion's dark theme) so dark parts stay visible
@@ -24,7 +24,7 @@ export const BUILTIN = {
     '--paper': '#1e1f21', '--paper-2': '#2a2c2f', '--card': '#26282b', '--input': '#303235', '--hover': '#2f3236',
     '--ink': '#e6e4df', '--ink-2': '#a9a59c', '--ink-3': '#75716a', '--line': '#5a5d62', '--rule': '#3a3d41',
     '--accent': '#f06a33', '--accent-ink': '#ffffff', '--accent-hover': '#ff8150', '--accent-soft': '#4a2a1c', '--link': '#f06a33',
-    '--select-bg': '#1f3a66', '--select-fg': '#e6e4df', '--focus': '#4c8dff', '--shadow': 'rgba(0,0,0,.35)',
+    '--select-bg': '#1f3a66', '--select-fg': '#e6e4df', '--focus': '#4c8dff', '--shadow': 'rgba(0,0,0,.35)', '--error': '#f4838f',
     '--viewport-top': '#9a9ea4', '--viewport-bottom': '#63676d', '--viewport-dot': 'rgba(0,0,0,.10)',
   },
 };
@@ -223,6 +223,7 @@ export function vscodeToTheme(t) {
     '--select-fg': on('list.activeSelectionForeground') || (fg ? ink : base['--select-fg']),
     '--focus': on('focusBorder') || base['--focus'],
     '--shadow': base['--shadow'],
+    '--error': base['--error'],
     '--viewport-dot': base['--viewport-dot'],
   };
   if (editorBg) {

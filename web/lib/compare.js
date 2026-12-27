@@ -79,3 +79,19 @@ export function diffParts(a, b) {
   for (const k of b.keys()) if (!a.has(k)) out.set(k, 'added');
   return out;
 }
+
+// How a status looks. Its mark carries the meaning; the colours alone are too close for many
+// colour-blind people, and they are fixed: no theme changes them. style.css has the same ones.
+export const STATUS_ORDER = ['changed', 'moved', 'added', 'removed', 'same'];
+export const STATUS_MARKS = { changed: '~', moved: '→', added: '+', removed: '−', same: '=' };
+export const STATUS_COLORS = { same: 0xb9b4a8, moved: 0x8a5cd1, changed: 0xe5531a, added: 0x2e9e5b, removed: 0xc2304a };
+const OLDER = 0x8f8a7d;
+
+// { color, ghost } of a part in the 3D view. older: it is in revision A; focus: the status picked in the legend
+export function statusStyle(status, { overlay = false, older = false, onlyChanges = false, focus = null } = {}) {
+  const twin = overlay && older && status !== 'removed'; // the overlay draws the newer one solid
+  return {
+    color: twin ? OLDER : STATUS_COLORS[status],
+    ghost: twin || (focus ? status !== focus : status === 'same' && onlyChanges),
+  };
+}
