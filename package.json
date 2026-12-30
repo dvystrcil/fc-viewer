@@ -9,8 +9,8 @@
     "test": "node --test 'test/*.test.mjs' && python3 -m unittest discover -s test -p 'test_*.py'"
   },
   "dependencies": {
-    "@fontsource/ibm-plex-mono": "6.0.1",
-    "@fontsource/ibm-plex-sans-condensed": "6.0.1",
+    "@fontsource/ibm-plex-mono": "6.0.2",
+    "@fontsource/ibm-plex-sans-condensed": "6.0.2",
     "fflate": "0.8.4",
     "occt-import-js": "0.0.23",
     "three": "0.188.0"
